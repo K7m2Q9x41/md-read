@@ -2,7 +2,7 @@ import { parseInWorker } from './markdown/parseWorker'
 import type { HeadingItem, ReaderDocument, ReaderRegion, ReaderRegionType } from './types'
 import { blockHtmlWithSourceIndent, renderFootnotes, renderVideoNode, withWechatSearchTerms } from './markdown/render'
 import { createRenderContext, nodeText, renderMath, resolveMarkdownReferences, type MarkdownUrlResolver, type MdastNode } from './markdown/shared'
-import { formatPastedText, isLikelyProseBlock, normalizeMixedOrderedListSource } from './pasteMarkdown'
+import { formatPastedText, isLikelyProseBlock, normalizeMixedOrderedListSource } from './pasteText'
 import { asciiTreeToTree, isAsciiTreeBody, type AsciiTreeNode } from './asciiDiagram'
 import { restoreWechatLinks, attachImageCaptions, isTimestampedParagraph, markdownProcessor as processor, normalizeArticleStrong, normalizeLatexDelimiters, normalizeMixedOrderedLists, promoteStandaloneImageLinks, promoteTimestampedParagraphs, removeEmptyListItems, restoreClipboardCodeCards, restoreSplitStepsLists } from './markdown/fragment'
 

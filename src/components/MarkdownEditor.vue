@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatClipboardToMarkdown } from '../pasteMarkdown'
 import { computed, getCurrentInstance, h, render, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { Compartment, EditorState, Prec } from '@codemirror/state'
 import { EditorView, keymap, drawSelection, dropCursor, lineNumbers, highlightActiveLine } from '@codemirror/view'
@@ -342,6 +343,7 @@ onBeforeUnmount(() => {
 })
 
 defineExpose({
+  formatClipboardToMarkdown,
   get selectionStart() { return view?.state.selection.main.from ?? 0 },
   get selectionEnd() { return view?.state.selection.main.to ?? 0 },
   get scrollTop() { return view?.scrollDOM.scrollTop ?? 0 },

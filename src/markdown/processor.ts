@@ -1,8 +1,10 @@
-import { unified, type Plugin } from 'unified'
-import remarkFrontmatter from 'remark-frontmatter'
-import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
-import remarkParse from 'remark-parse'
+import { fromMarkdown, type Options } from 'mdast-util-from-markdown'
+import { frontmatterFromMarkdown } from 'mdast-util-frontmatter'
+import { gfmFromMarkdown } from 'mdast-util-gfm'
+import { mathFromMarkdown } from 'mdast-util-math'
+import { frontmatter } from 'micromark-extension-frontmatter'
+import { gfm } from 'micromark-extension-gfm'
+import { math } from 'micromark-extension-math'
 import type { Code, Tokenizer } from 'micromark-util-types'
 import type { MdastNode } from './shared'
 
@@ -53,12 +55,13 @@ const tokenizeObsidianImage: Tokenizer = function (effects, ok, nok) {
   }
 }
 
-const remarkObsidianImages: Plugin = function () {
-  const data = this.data()
-  const syntax = data.micromarkExtensions ??= []
-  const nodes = data.fromMarkdownExtensions ??= []
-  syntax.push({ text: { [imageMarker]: { tokenize: tokenizeObsidianImage } } })
-  nodes.push({
+// Readers only parse Markdown. Register syntax and AST handlers without serializers.
+const options: Options = {
+  extensions: [
+    gfm({ singleTilde: false }), frontmatter(['yaml', 'toml']), math(),
+    { text: { [imageMarker]: { tokenize: tokenizeObsidianImage } } },
+  ],
+  mdastExtensions: [gfmFromMarkdown(), frontmatterFromMarkdown(['yaml', 'toml']), mathFromMarkdown(), {
     enter: {
       obsidianImage(token) {
         const path = this.sliceSerialize(token).slice(3, -2).trim()
@@ -67,15 +70,12 @@ const remarkObsidianImages: Plugin = function () {
       },
     },
     exit: { obsidianImage(token) { this.exit(token) } },
-  })
+  }],
 }
 
-export const markdownProcessor = unified()
-  .use(remarkParse)
-  .use(remarkGfm, { singleTilde: false })
-  .use(remarkFrontmatter, ['yaml', 'toml'])
-  .use(remarkMath)
-  .use(remarkObsidianImages)
+export const markdownProcessor = {
+  parse(source: string) { return fromMarkdown(source, options) },
+}
 
 export function markdownTableLineIndexes(source: string): Set<number> {
   const lines = new Set<number>()

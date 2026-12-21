@@ -1,4 +1,4 @@
-import { formatPastedText, normalizeMixedOrderedListSource } from './pasteMarkdown'
+import { formatPastedText, normalizeMixedOrderedListSource } from './pasteText'
 import { normalizeLatexDelimiters } from './markdown/fragment'
 import { markdownTableLineIndexes } from './markdown/processor'
 import type { ReaderRegion } from './types'

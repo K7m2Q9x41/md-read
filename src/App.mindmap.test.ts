@@ -14,6 +14,10 @@ vi.mock(import('./components/WebPreviewPanel.vue'), async importOriginal => ({
   }),
 }))
 
+async function waitForMindmap(host: HTMLElement) {
+  await vi.waitFor(() => expect(host.querySelector('.reader-mindmap-layout')).not.toBeNull())
+}
+
 async function selectLayout(host: HTMLElement, value: 'balanced' | 'clustered' | 'radial' | 'knowledge' | 'modules' | 'matrix') {
   const layout = host.querySelector<HTMLSelectElement>('[aria-label="导图布局"]')!
   layout.value = value
@@ -36,7 +40,7 @@ it('keeps the same toolbar and document title across all mindmap layouts', async
       return button!
     })
     tab.click()
-    await nextTick()
+    await waitForMindmap(host)
     const toolbar = host.querySelector('.reader-mindmap-heading')!
     for (const mode of ['clustered', 'radial', 'balanced', 'knowledge', 'modules', 'matrix'] as const) {
       await selectLayout(host, mode)
@@ -83,7 +87,7 @@ it('edits, sorts and deletes Markdown sections from the mindmap', async () => {
   try {
     await vi.waitFor(() => expect(button('思维导图')).toBeDefined())
     button('思维导图').click()
-    await nextTick()
+    await waitForMindmap(host)
     const layout = host.querySelector<HTMLSelectElement>('[aria-label="导图布局"]')!
     layout.value = 'modules'
     layout.dispatchEvent(new Event('change', { bubbles: true }))
@@ -169,7 +173,7 @@ it('pauses a large expand-all while panning and stops mounting when collapsed', 
     })
     vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] })
     tab.click()
-    await nextTick()
+    await waitForMindmap(host)
     const layout = host.querySelector<HTMLSelectElement>('[aria-label="导图布局"]')!
     layout.value = 'balanced'
     layout.dispatchEvent(new Event('change', { bubbles: true }))
@@ -272,7 +276,7 @@ it.each([
       return button!
     })
     tab.click()
-    await nextTick()
+    await waitForMindmap(host)
     await selectLayout(host, 'balanced')
     const viewport = host.querySelector<HTMLElement>(selector)!
     const capture = vi.fn()
@@ -405,7 +409,7 @@ it.each([
       return button!
     })
     tab.click()
-    await nextTick()
+    await waitForMindmap(host)
     await selectLayout(host, 'balanced')
 
     const canvas = host.querySelector<HTMLElement>(selector)!
@@ -455,7 +459,7 @@ it('keeps document tabs and view controls usable when switching documents in the
   try {
     await vi.waitFor(() => expect(mode('思维导图')).toBeDefined())
     mode('思维导图').click()
-    await nextTick()
+    await waitForMindmap(host)
     expect(host.querySelector('.reader-mindmap-flows')?.textContent).toContain('播放数据流')
 
     host.querySelector<HTMLButtonElement>('[aria-label="阅读空间"]')!.click()
@@ -575,7 +579,7 @@ it.each(['思维导图', '并排'])('opens the shared image viewer from %s', asy
       return button!
     })
     viewButton.click()
-    await nextTick()
+    await waitForMindmap(host)
     if (tab === '思维导图') await selectLayout(host, 'balanced')
     if (tab === '思维导图') {
       const canvas = host.querySelector('.reader-mindmap-scroll')!
@@ -666,7 +670,7 @@ it.each(['思维导图', '并排'])('opens links from a full-text node in the bu
       return button!
     })
     tab.click()
-    await nextTick()
+    await waitForMindmap(host)
     host.querySelector<HTMLAnchorElement>('.reader-mindmap a[href="https://course.example/"]')!.click()
     await nextTick()
     const activeWebTab = () => host.querySelector('.web-tab-title[aria-pressed="true"]')?.textContent
@@ -712,7 +716,7 @@ it('shows a lead image in the split map before opening any node and can jump to 
       return button!
     })
     split.click()
-    await nextTick()
+    await waitForMindmap(host)
     await selectLayout(host, 'balanced')
     const intro = host.querySelector('.reader-split-mindmap-scroll .tree-root-intro')!
     expect(intro.querySelector('img[alt="流程概览"]')?.getAttribute('src')).toBe(leadUrl)
@@ -744,7 +748,7 @@ it('groups timed chapters and reads across clusters in source order', async () =
     const button = (label: string) => [...host.querySelectorAll('button')].find(node => node.textContent?.trim() === label)!
     await vi.waitFor(() => expect(button('思维导图')).toBeDefined())
     button('思维导图').click()
-    await nextTick()
+    await waitForMindmap(host)
     await selectLayout(host, 'clustered')
 
     const tree = host.querySelector('.tree-diagram.is-clustered')!
@@ -801,7 +805,7 @@ it('selects the radial layout and follows the next chapter onto another page', a
       return button!
     })
     tab.click()
-    await nextTick()
+    await waitForMindmap(host)
     const layout = host.querySelector<HTMLSelectElement>('[aria-label="导图布局"]')!
     expect([...layout.options].map(option => option.textContent)).toEqual(['主题簇地图', '放射总览', '左右布局', '知识关系图（试用）', '模块聚合', '矩阵'])
     layout.value = 'radial'
@@ -842,7 +846,7 @@ it('opens a concept relation and reveals its source from the knowledge map', asy
       return button!
     })
     tab.click()
-    await nextTick()
+    await waitForMindmap(host)
     const layout = host.querySelector<HTMLSelectElement>('[aria-label="导图布局"]')!
     layout.value = 'knowledge'
     layout.dispatchEvent(new Event('change', { bubbles: true }))
@@ -887,7 +891,7 @@ it('keeps the cluster overview compact and reveals a later chapter when reading 
       return button!
     })
     tab.click()
-    await nextTick()
+    await waitForMindmap(host)
     await selectLayout(host, 'clustered')
     const clusters = [...host.querySelectorAll('.tree-chapter-cluster')]
     const count = (index: number) => clusters[index].querySelectorAll(':scope > .tree-item').length
@@ -1067,7 +1071,7 @@ it('locates the document start, intro, timestamped chapter and chapter summary i
   try {
     await vi.waitFor(() => expect(host.querySelector('.reader-display-switch')).not.toBeNull())
     host.querySelector<HTMLButtonElement>('[aria-keyshortcuts="Control+Alt+M Meta+Alt+M"]')!.click()
-    await nextTick()
+    await waitForMindmap(host)
     await selectLayout(host, 'clustered')
     const locate = [...host.querySelectorAll<HTMLButtonElement>('.reader-mindmap-actions button')]
       .find(button => button.textContent?.trim() === '定位原文')!
@@ -1125,7 +1129,7 @@ it('shows representative chapter blocks while chapters are collapsed and jumps t
   try {
     await vi.waitFor(() => expect(host.querySelector('.reader-display-switch')).not.toBeNull())
     host.querySelector<HTMLButtonElement>('[aria-keyshortcuts="Control+Alt+M Meta+Alt+M"]')!.click()
-    await nextTick()
+    await waitForMindmap(host)
     await selectLayout(host, 'clustered')
     const map = host.querySelector('.reader-split-mindmap-scroll')!
     expect(map.textContent).toContain('课程文件')
@@ -1169,7 +1173,7 @@ it('opens flowchart playback from the mind map and lets the reader stop it', asy
   try {
     await vi.waitFor(() => expect(findButton(host, '思维导图')).toBeDefined())
     findButton(host, '思维导图')!.click()
-    await nextTick()
+    await waitForMindmap(host)
     const playButton = findButton(host, '播放数据流')
     expect(playButton).toBeDefined()
     playButton!.click()
@@ -1238,7 +1242,7 @@ it('opens the mind map at the exact reading heading and restores the Markdown sc
     const center = vi.spyOn(HTMLElement.prototype, 'scrollIntoView')
     try {
       mode('思维导图').click()
-      await nextTick()
+      await waitForMindmap(host)
       await selectLayout(host, 'balanced')
       const selected = host.querySelector<HTMLElement>('.is-mindmap-selected')
       expect(selected?.dataset.mindmapNode).toBe('0.1.0')
@@ -1294,7 +1298,7 @@ it('selects titles separately, disambiguates matches, and preserves branches aft
   try {
     await vi.waitFor(() => expect(button('思维导图')).toBeDefined())
     button('思维导图').click()
-    await nextTick()
+    await waitForMindmap(host)
     await selectLayout(host, 'balanced')
     const toolbar = host.querySelector('.reader-mindmap-heading')
     const viewport = host.querySelector('.reader-viewport')!

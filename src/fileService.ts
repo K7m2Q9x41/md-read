@@ -4,9 +4,8 @@ import { appDataDir, configDir } from '@tauri-apps/api/path'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { copyFile, mkdir, readDir, readFile, readTextFile, stat, watch, writeFile, writeTextFile } from '@tauri-apps/plugin-fs'
 import { renderMarkdownFragment } from './markdown/fragment'
-import { markdownMediaDestinations } from './markdown/mediaDestinations'
 import { isQuarkImageUrl } from './markdown/shared'
-import { promoteClipboardImageLinks } from './pasteMarkdown'
+import { promoteClipboardImageLinks } from './pasteText'
 
 const isTauri = () => tauriIsTauri()
 
@@ -527,6 +526,7 @@ export async function organizeMarkdownAssets(markdownPath: string, source: strin
   if (!isTauri()) throw new Error('媒体整理需要桌面端')
   const directory = dirnameOf(markdownPath)
   if (!directory) throw new Error('请先将 Markdown 保存到本地，再整理媒体')
+  const { markdownMediaDestinations } = await import('./markdown/mediaDestinations')
   const destinations = markdownMediaDestinations(source)
   const urls = destinations.map(item => item.url)
   const replacements = new Map<string, string>()
@@ -610,6 +610,7 @@ export async function deleteSystemEntry(
       const source = await readTextFile(path)
       const candidates = new Set<string>()
       const assetDirectory = `${normalizeLocalPath(directory).replace(/\/$/, '')}/.moyue-assets/`
+      const { markdownMediaDestinations } = await import('./markdown/mediaDestinations')
       for (const { url } of markdownMediaDestinations(source)) {
         const asset = localEditorImagePath(path, url)
         if (!asset) continue
@@ -646,6 +647,7 @@ export async function moveFilePath(path: string, nextPath: string, scanRoot = di
     const assetFolder = `moved-${crypto.randomUUID()}`
     const copies = new Map<string, string>()
     const replacements: Array<{ from: number; to: number; url: string }> = []
+    const { markdownMediaDestinations } = await import('./markdown/mediaDestinations')
     for (const { from, to, url } of markdownMediaDestinations(source)) {
       const asset = localEditorImagePath(path, url.trim())
       if (!asset || (!isImagePath(asset) && !/\.(?:mp4|webm|mov|m4v|ogv|ogg|vtt)$/i.test(asset))
@@ -871,6 +873,7 @@ async function moveRenamedMediaDirectory(path: string, nextPath: string, scanRoo
     const sources = openDocuments.filter(doc => doc.path !== path).map(doc => doc.source)
     const shared = await findSharedAssets(scanRoot, present.map(folder => folder.old), sources, nextPath)
     const source = await readTextFile(nextPath)
+    const { markdownMediaDestinations } = await import('./markdown/mediaDestinations')
     const destinations = markdownMediaDestinations(source)
     const edits: { from: number; to: number; value: string }[] = []
     for (const folder of present) {

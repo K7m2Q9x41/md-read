@@ -3,7 +3,7 @@ import { createDocumentAssets } from '../documentAssets'
 import { defineStore } from 'pinia'
 import { deleteAnnotation, deleteDocument, persistRenamedDocument, getLocalProgress, getProgress, loadAnnotations, recoverAnnotations, loadDocumentSnapshots, loadDocumentSnapshotsAsync, saveAnnotation, saveDocument, saveDocumentSnapshot, saveProgress } from '../persistence'
 import { authorizeMarkdownAssets, createRemoteAssetMap, createTauriAssetMap, downloadMarkdownImages, openMarkdownFile, openMarkdownFolder, readMarkdownPath, resolveMarkdownAssetUrl, writeMarkdownFile, type OpenedFile } from '../fileService'
-import { builtInThemes, cssVariables, defaultTokens } from '../themes'
+import { builtInThemes, cssVariables, defaultTokens } from '../themeCore'
 import { interfaceFont } from '../fonts'
 import { parseMarkdown, parseMarkdownAsync, type MarkdownUrlResolver } from '../parser'
 import { workerThreshold } from '../markdown/parseWorker'
@@ -317,7 +317,6 @@ export const useReaderStore = defineStore('reader', () => {
       saved.forEach((document) => restoredDocuments.set(document.id, null))
     }
     else {
-      const { parseMarkdown } = await import('../parser')
       documents.value = [parseMarkdown('欢迎开始 · Moyue.md', sample)]
     }
     openDocumentIds.value = openIds

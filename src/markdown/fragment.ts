@@ -2,7 +2,7 @@ import { parseComparisonLayout, renderComparisonLayout } from '../comparisonLayo
 import { markdownProcessor } from './processor'
 import { blockHtmlWithSourceIndent, renderFootnotes } from './render'
 import { createRenderContext, nodeText, resolveMarkdownReferences, type MarkdownUrlResolver, type MdastNode } from './shared'
-import { clipboardCodeCardLanguage, clipboardStepsMarkdown, isClipboardImageLink, normalizeMixedOrderedListSource, readClipboardStep } from '../pasteMarkdown'
+import { clipboardCodeCardLanguage, clipboardStepsMarkdown, isClipboardImageLink, normalizeMixedOrderedListSource, readClipboardStep } from '../pasteText'
 
 export { markdownProcessor } from './processor'
 

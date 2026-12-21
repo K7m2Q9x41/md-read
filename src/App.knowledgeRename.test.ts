@@ -35,7 +35,7 @@ it('preserves the migrated source and cites its new location when a pending answ
   try {
     await vi.waitFor(() => expect(host.querySelector('.save-pasted-button')).not.toBeNull())
     host.querySelector<HTMLButtonElement>('.workspace-rail button[title="AI 知识库"]')!.click()
-    await nextTick()
+    await vi.waitFor(() => expect(host.querySelector('.knowledge-page')).not.toBeNull())
     const input = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="询问知识库"]')!
     input.value = '重试次数是多少？'
     input.dispatchEvent(new Event('input', { bubbles: true }))
@@ -88,7 +88,7 @@ it('answers what it can do without selected sources or a model request', async (
   try {
     await vi.waitFor(() => expect(host.querySelector('.workspace-rail button[title="AI 知识库"]')).not.toBeNull())
     host.querySelector<HTMLButtonElement>('.workspace-rail button[title="AI 知识库"]')!.click()
-    await nextTick()
+    await vi.waitFor(() => expect(host.querySelector('.knowledge-page')).not.toBeNull())
     const input = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="询问知识库"]')!
     const send = host.querySelector<HTMLButtonElement>('button[aria-label="发送问题"]')!
     input.value = '这份资料能解决什么问题？'
@@ -234,7 +234,7 @@ it('switches to a listed OpenAI-compatible model and allows manual entry when li
   try {
     await vi.waitFor(() => expect(host.querySelector('.reader-page')).not.toBeNull())
     host.querySelector<HTMLButtonElement>('.workspace-rail button[title="AI 知识库"]')!.click()
-    await nextTick()
+    await vi.waitFor(() => expect(host.querySelector('.knowledge-page')).not.toBeNull())
     host.querySelector<HTMLButtonElement>('.knowledge-model-trigger')!.click()
     const modelButton = () => host.querySelector<HTMLButtonElement>('.knowledge-model-name')
     await vi.waitFor(() => expect(modelButton()?.textContent).toContain('qwen2.5:7b'))

@@ -1,5 +1,5 @@
 import { scanMindmapHeadings, type AsciiTreeNode } from './asciiDiagram'
-import { normalizeTimestampedHeadings } from './pasteMarkdown'
+import { normalizeTimestampedHeadings } from './pasteText'
 import type { ReaderDocument } from './types'
 
 type Section = { start: number; end: number; depth: number; label: string }
