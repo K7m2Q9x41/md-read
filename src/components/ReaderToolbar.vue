@@ -1,6 +1,7 @@
 <script lang="ts">
 import { defineComponent, type PropType } from 'vue'
 import type { ReaderToolbarBindings } from '../App.vue'
+import LiquidTab from './LiquidTab.vue'
 import AppIcon from './AppIcon.vue'
 import IconButton from './IconButton.vue'
 import AppDropdown from './AppDropdown.vue'
@@ -13,7 +14,7 @@ import WorkspaceActions from './WorkspaceActions.vue'
 import ReaderHeader from './ReaderHeader.vue'
 
 export default defineComponent({
-  components: { AppIcon, IconButton, AppDropdown, FontPicker, AiWebMenu, WebResourcesMenu, Button, SlidingTabs, WorkspaceActions, ReaderHeader },
+  components: { LiquidTab, AppIcon, IconButton, AppDropdown, FontPicker, AiWebMenu, WebResourcesMenu, Button, SlidingTabs, WorkspaceActions, ReaderHeader },
   props: {
     bindings: { type: Object as PropType<ReaderToolbarBindings>, required: true },
   },
@@ -40,6 +41,7 @@ export default defineComponent({
           </div>
         </div>
         <div ref="readerTabScroll" class="reader-tab-scroll" role="tablist" aria-label="已打开文档">
+          <LiquidTab :selected="store.currentDocumentId" />
           <div v-for="document in store.openDocuments" :key="document.id" class="reader-tab" :class="{ active: store.currentDocumentId === document.id }" role="tab" :aria-selected="store.currentDocumentId === document.id" :aria-label="`打开 ${tabLabel(document)}`" :title="`${tabLabel(document)}\n${document.path}`" tabindex="0" @click="chooseDocument(document.id)" @contextmenu.prevent="openTabContextMenu($event, document.id)" @keydown.shift.f10.prevent.stop="openTabContextMenu($event, document.id)" @auxclick="onTabAuxClick($event, document.id)" @keydown.enter="chooseDocument(document.id)" @keydown.space.prevent="chooseDocument(document.id)">
             <span><AppIcon name="reader" :size="15" /></span>
             <strong>{{ tabLabel(document) }}</strong>
@@ -100,15 +102,15 @@ export default defineComponent({
             <AiWebMenu :previews="aiWebPreviews" @select="openAiWebModel" />
             <WebResourcesMenu @select="site => openWebTab(site.url, site.name)" />
             <button type="button" @keydown.enter.stop @click="addWebTab('', '新标签页')">打开网页</button>
-            <button v-if="(hasWebPreviews || readerDisplayMode === 'html') && readerSidebarAvailable" type="button" aria-controls="reader-sidebar"
+          </div>
+          <div class="reader-reading-actions">
+            <SlidingTabs class="reader-display-switch" label="阅读视图" :selected="readerDisplayMode"
+              :items="readerViewTabs" @select="selectReaderView" />
+            <button class="reader-outline-action" v-if="(hasWebPreviews || readerDisplayMode === 'html') && readerSidebarAvailable" type="button" aria-controls="reader-sidebar"
               :aria-expanded="!outlinePanelCollapsed && leftPanelTab === 'outline'"
               :class="{ active: !outlinePanelCollapsed && leftPanelTab === 'outline' }"
               @keydown.enter.stop @click="toggleReaderOutline">大纲</button>
-          </div>
-          <div class="reader-reading-actions">
             <Button v-if="mindmapReturnPath && readerDisplayMode === 'split'" size="small" type="secondary" @click="returnToMindmapNode">回到导图节点</Button>
-            <SlidingTabs class="reader-display-switch" label="阅读视图" :selected="readerDisplayMode"
-              :items="readerViewTabs" @select="selectReaderView" />
             <div v-if="readerDisplayMode !== 'html'" class="reader-navigation" aria-label="阅读位置与跳转">
               <span v-if="advancedSettings.showReadingProgress" class="reader-progress-label" aria-live="polite">阅读到 {{ Math.round(readerScrollPercent * 100) }}%</span>
               <button class="reader-zoom-button" type="button" :disabled="store.readerSettings.fontSize <= 15" aria-label="缩小正文字号" title="缩小正文字号" @click="changeReaderZoom(-1, false)">A−</button>
@@ -133,3 +135,48 @@ export default defineComponent({
     </template>
   </ReaderHeader>
 </template>
+
+<style scoped>
+/* Switching modes must not change the hit areas under the pointer. */
+.reader-reading-actions .reader-display-switch :deep(button) {
+  font-weight: 550 !important;
+}
+.reader-reading-actions .reader-outline-action {
+  background: transparent;
+  color: var(--muted);
+  font: 500 13px var(--ui-font);
+  white-space: nowrap;
+}
+.reader-reading-actions .reader-outline-action:is(.active, :hover) { color: var(--accent); }
+.reader-tabbar > .reader-tab-scroll {
+  position: relative;
+  isolation: isolate;
+  align-items: center;
+  padding: 0 3px !important;
+  min-height: 36px;
+}
+.reader-tabbar > .reader-tab-scroll > .reader-tab {
+  height: 32px !important;
+  border-radius: 9px !important;
+  padding-block: 0 !important;
+  min-height: 0;
+  border-color: transparent !important;
+}
+.reader-tabbar > .reader-tab-scroll > .reader-tab > .reader-tab-close {
+  height: 24px;
+  padding: 0;
+  color: inherit;
+}
+.reader-tabbar > .reader-tab-scroll > .reader-tab > .reader-tab-close:hover {
+  background: #80808024;
+}
+.reader-tab-scroll > .reader-tab.active > :is(span, .reader-tab-close) { color: #525252; }
+.reader-tab-scroll > .reader-tab.active > strong {
+  color: #20242b;
+}
+.reader-tab-scroll > .reader-tab.active {
+  background: transparent !important;
+  box-shadow: none !important;
+  border-color: transparent !important;
+}
+</style>

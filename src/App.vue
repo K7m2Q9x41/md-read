@@ -1069,7 +1069,15 @@ let pendingHtmlHeading: { documentId: string; regionId: string; fromOutline: boo
 const readerHtmlPreviewError = ref('')
 const readerHtmlPreviewLoading = ref(false)
 const readerHtmlReturnScrollPercent = ref(0)
-let readerHtmlPreviewRequest = 0
+// Keep only the current preview. A second click on the active HTML tab
+// explicitly refreshes external assets without having to edit the document.
+const previewKey = computed(() => JSON.stringify([
+  store.currentDocumentId, store.currentDocument?.path, store.currentDocument?.sourceHash,
+  store.activeThemeId, store.readerSettings.fontSize, store.readerSettings.lineHeight,
+  store.readerSettings.width, store.readerSettings.fontFamily,
+]))
+let renderedKey = ''
+let previewTask: Promise<void> | undefined
 function hasCourseOutline(document: ReaderDocument | null | undefined) {
   return (document?.headings.filter(heading => /\d{1,2}:\d{2}/.test(heading.text)).length ?? 0) >= 2
 }
@@ -3718,19 +3726,35 @@ async function showReaderHtmlPreview() {
   const document = store.currentDocument
   if (!document) return
   readerOutlineNavigation.clear()
-  const request = ++readerHtmlPreviewRequest
-  if (readerDisplayMode.value !== 'html') readerHtmlReturnScrollPercent.value = currentViewportPercent()
+  const key = previewKey.value
+  const returning = readerDisplayMode.value !== 'html'
+  if (returning) readerHtmlReturnScrollPercent.value = currentViewportPercent()
   readerDisplayMode.value = 'html'
+  if (renderedKey === key && (readerHtmlPreviewLoading.value || (returning && readerHtmlPreview.value))) return
+  renderedKey = key
   readerHtmlPreview.value = ''
   readerHtmlPreviewError.value = ''
   readerHtmlPreviewLoading.value = true
-  try {
-    const html = await exportHtmlSource(document, true, true)
-    if (request === readerHtmlPreviewRequest && store.currentDocumentId === document.id && readerDisplayMode.value === 'html') readerHtmlPreview.value = html
-  } catch (error) {
-    if (request === readerHtmlPreviewRequest && store.currentDocumentId === document.id) readerHtmlPreviewError.value = error instanceof Error ? error.message : String(error)
-  } finally {
-    if (request === readerHtmlPreviewRequest) readerHtmlPreviewLoading.value = false
+
+  // Serialize expensive diagram and image conversion. Skip superseded jobs
+  // before they start, including changes made while dragging a settings slider.
+  const previous = previewTask
+  const task: Promise<void> = Promise.resolve(previous).then(async () => {
+    if (previewTask !== task || previewKey.value !== key) return
+    try {
+      const html = await exportHtmlSource(document, true, true)
+      if (previewTask === task && previewKey.value === key) readerHtmlPreview.value = html
+    } catch (error) {
+      if (previewTask === task && previewKey.value === key) {
+        readerHtmlPreviewError.value = error instanceof Error ? error.message : String(error)
+      }
+    }
+  })
+  previewTask = task
+  await task
+  if (previewTask === task) {
+    previewTask = undefined
+    readerHtmlPreviewLoading.value = false
   }
 }
 
@@ -3738,11 +3762,14 @@ const readerViewTabs = computed(() => [
   { value: 'markdown', label: 'Markdown' },
   { value: 'mindmap', label: '思维导图' },
   { value: 'split', label: '并排', title: '正文并排导图（Ctrl/Cmd + Alt + M）', shortcut: 'Control+Alt+M Meta+Alt+M' },
-  { value: 'html', label: 'HTML', disabled: readerHtmlPreviewLoading.value },
+  { value: 'html', label: 'HTML' },
 ] as const)
 
 function selectReaderView(mode: typeof readerDisplayMode.value) {
-  if (mode === 'html') return showReaderHtmlPreview()
+  if (mode === 'html') {
+    if (readerDisplayMode.value === 'html' && readerHtmlPreviewLoading.value) return
+    return showReaderHtmlPreview()
+  }
   setReaderDisplayMode(mode)
   if (mode === 'split') leftPanelTab.value = 'outline'
 }
@@ -5938,7 +5965,10 @@ watch(() => [store.mode, store.activeThemeId, store.readerSettings.fontSize, sto
   virtualMeasuredHeights.value = new Map()
   nextTick(() => { syncVirtualViewport(); observeReaderLayout() })
 })
-watch(() => [store.currentDocumentId, store.currentDocument?.sourceHash, store.activeThemeId, store.readerSettings.fontSize, store.readerSettings.lineHeight, store.readerSettings.width, store.readerSettings.fontFamily], () => {
+watch(previewKey, key => {
+  if (renderedKey === key) return
+  renderedKey = ''
+  readerHtmlPreview.value = ''
   if (readerDisplayMode.value === 'html') void showReaderHtmlPreview()
 })
 watch(virtualRange, () => {

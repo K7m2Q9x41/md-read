@@ -348,7 +348,12 @@ it('keeps top alignment for an outline click made while HTML preview is loading'
       .find(button => button.textContent?.trim() === label)
     await vi.waitFor(() => expect(button('HTML')).toBeDefined())
     button('大纲')!.click()
+    const switcher = host.querySelector('.reader-display-switch')!
     button('HTML')!.click()
+    await nextTick()
+    expect(button('HTML')!.disabled).toBe(false)
+    expect(host.querySelector('.reader-reading-actions')?.firstElementChild).toBe(switcher)
+    expect(switcher.nextElementSibling?.textContent?.trim()).toBe('大纲')
     const frame = await vi.waitFor(() => {
       const preview = host.querySelector<HTMLIFrameElement>('iframe[title="HTML 网页预览"]')
       expect(preview).not.toBeNull()
@@ -377,5 +382,38 @@ it('keeps top alignment for an outline click made while HTML preview is loading'
     app.unmount()
     host.remove()
     localStorage.clear()
+  }
+})
+
+it('reuses unchanged HTML across repeated view switches and refreshes after a style change', async () => {
+  const pinia = createPinia()
+  const store = useReaderStore(pinia)
+  vi.spyOn(store, 'bootstrap').mockResolvedValue()
+  await store.addOpenedFiles([{ path: 'repeat.md', source: '# Repeat' }], { persist: false })
+  const prepare = vi.spyOn(await import('./exportDiagrams'), 'prepareExportDiagrams')
+  const host = document.body.appendChild(document.createElement('div'))
+  const app = createApp(App).use(pinia)
+  app.mount(host)
+  try {
+    const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('.reader-display-switch button')]
+      .find(tab => tab.textContent?.trim() === label)!
+    const preview = () => host.querySelector('iframe[srcdoc]')?.getAttribute('srcdoc')
+    await vi.waitFor(() => expect(button('HTML')).toBeDefined())
+    for (let index = 0; index < 10; index++) {
+      button('HTML').click()
+      await nextTick()
+      await vi.waitFor(() => expect(preview()).toContain('Repeat'))
+      button('Markdown').click()
+      await nextTick()
+    }
+    expect(prepare).toHaveBeenCalledTimes(1)
+    store.updateSettings({ fontSize: store.readerSettings.fontSize === 19 ? 18 : 19 })
+    button('HTML').click()
+    await vi.waitFor(() => expect(preview()).toContain('Repeat'))
+    expect(prepare).toHaveBeenCalledTimes(2)
+  } finally {
+    prepare.mockRestore()
+    app.unmount()
+    host.remove()
   }
 })
