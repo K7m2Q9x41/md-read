@@ -10,27 +10,27 @@ export const defaultTokens: ThemeTokens = {
 export const builtInThemes: MoyueTheme[] = [
   {
     builtIn: true,
-    manifest: { schemaVersion: 1, id: 'quiet-moss', name: '静默苔原', version: '1.0.0', author: 'Moyue', mode: 'light', description: '暖灰纸色与苔绿标记，适合白天长时间阅读', entry: { tokens: 'tokens.json', reader: 'reader.css', markdown: 'markdown.css', components: 'components.css' } },
+    manifest: { schemaVersion: 1, id: 'quiet-moss', name: '静默苔原', version: '1.0.0', author: 'K7m2Q9x41', mode: 'light', description: '暖灰纸色与苔绿标记，适合白天长时间阅读', entry: { tokens: 'tokens.json', reader: 'reader.css', markdown: 'markdown.css', components: 'components.css' } },
     tokens: { color: { appBackground: '#e9e6dc', surface: '#f2efe6', surfaceRaised: '#fbfaf5', text: '#2c332e', textMuted: '#737a72', accent: '#617765', accentSoft: '#dce3d9', border: 'rgba(54,66,57,.16)', codeBackground: '#e4e3dc' }, reader: { width: 1000, fontSize: 18, lineHeight: 1.86, paragraphGap: 22, fontFamily: 'Iowan Old Style, Palatino Linotype, Georgia, serif' } }
   },
   {
     builtIn: true,
-    manifest: { schemaVersion: 1, id: 'paper-white', name: '纯净白纸', version: '1.0.0', author: 'Moyue', mode: 'light', description: '清晰的黑白对比，适合校对与结构化内容', entry: { tokens: 'tokens.json', reader: 'reader.css', markdown: 'markdown.css', components: 'components.css' } },
+    manifest: { schemaVersion: 1, id: 'paper-white', name: '纯净白纸', version: '1.0.0', author: 'K7m2Q9x41', mode: 'light', description: '清晰的黑白对比，适合校对与结构化内容', entry: { tokens: 'tokens.json', reader: 'reader.css', markdown: 'markdown.css', components: 'components.css' } },
     tokens: { color: { appBackground: '#edf0ef', surface: '#f8f9f8', surfaceRaised: '#ffffff', text: '#20272a', textMuted: '#5d686e', accent: '#2f716b', accentSoft: '#dbe8e5', border: 'rgba(32,43,47,.14)', codeBackground: '#f4f5f6' }, reader: { width: 1080, fontSize: 18, lineHeight: 1.78, paragraphGap: 18, fontFamily: 'Iowan Old Style, Palatino Linotype, Georgia, serif' } }
   },
   {
     builtIn: true,
-    manifest: { schemaVersion: 1, id: 'bamboo-shadow', name: '烟雨竹影', version: '1.0.0', author: 'Moyue', mode: 'light', description: '冷白宣纸、淡墨竹影和湿润的灰青，适合白天阅读与笔记', entry: { tokens: 'tokens.json', reader: 'reader.css', markdown: 'markdown.css', components: 'components.css' } },
+    manifest: { schemaVersion: 1, id: 'bamboo-shadow', name: '烟雨竹影', version: '1.0.0', author: 'K7m2Q9x41', mode: 'light', description: '冷白宣纸、淡墨竹影和湿润的灰青，适合白天阅读与笔记', entry: { tokens: 'tokens.json', reader: 'reader.css', markdown: 'markdown.css', components: 'components.css' } },
     tokens: { color: { appBackground: '#d7dbd7', surface: '#e7ebe7', surfaceRaised: '#f2f4ef', text: '#222824', textMuted: '#626b64', accent: '#465b4d', accentSoft: '#d2dad3', border: 'rgba(34,45,38,.19)', codeBackground: '#dfe5df' }, reader: { width: 1030, fontSize: 18, lineHeight: 1.92, paragraphGap: 23, fontFamily: 'FangSong, STFangsong, Noto Serif SC, SimSun, serif' } }
   },
   {
     builtIn: true,
-    manifest: { schemaVersion: 1, id: 'clear-margin', name: '清白留界', version: '1.0.0', author: 'Moyue', mode: 'light', description: '冷白页面、浅灰侧栏与细分隔线，适合专注写作与校对', entry: { tokens: 'tokens.json', reader: 'reader.css', markdown: 'markdown.css', components: 'components.css' } },
+    manifest: { schemaVersion: 1, id: 'clear-margin', name: '清白留界', version: '1.0.0', author: 'K7m2Q9x41', mode: 'light', description: '冷白页面、浅灰侧栏与细分隔线，适合专注写作与校对', entry: { tokens: 'tokens.json', reader: 'reader.css', markdown: 'markdown.css', components: 'components.css' } },
     tokens: { color: { appBackground: '#fafafa', surface: '#fafafa', surfaceRaised: '#ffffff', text: '#333333', textMuted: '#767676', accent: '#333333', accentSoft: '#eeeeee', border: '#e8e8e8', codeBackground: '#f6f6f6' }, reader: { width: 820, fontSize: 17, lineHeight: 1.76, paragraphGap: 18, fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif' } }
   },
   {
     builtIn: true,
-    manifest: { schemaVersion: 1, id: 'sketch-notebook', name: '手绘手账', version: '1.1.0', author: 'Moyue', mode: 'light', description: '清新点阵纸、薄荷绿标记与柔和手账气泡，适合轻快的阅读与笔记', entry: { tokens: 'tokens.json', reader: 'reader.css', markdown: 'markdown.css', components: 'components.css' } },
+    manifest: { schemaVersion: 1, id: 'sketch-notebook', name: '手绘手账', version: '1.1.0', author: 'K7m2Q9x41', mode: 'light', description: '清新点阵纸、薄荷绿标记与柔和手账气泡，适合轻快的阅读与笔记', entry: { tokens: 'tokens.json', reader: 'reader.css', markdown: 'markdown.css', components: 'components.css' } },
     tokens: {
       color: { appBackground: '#eaf1f0', surface: '#f5f8f6', surfaceRaised: '#fffefa', text: '#243c46', textMuted: '#52686f', accent: '#2f7d74', accentSoft: '#dcece7', border: '#c9dbd6', codeBackground: '#eef4f2' },
       // 正文与标题均使用清晰字体，手账感由胶带、荧光笔与不规则边框承载（见 sketch-notebook.css）

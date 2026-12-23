@@ -2,6 +2,7 @@
   "name": "moyue-reader",
   "private": true,
   "version": "0.1.0",
+  "author": "K7m2Q9x41 <K7m2Q9x41@users.noreply.github.com>",
   "type": "module",
   "scripts": {
     "dev": "vite",

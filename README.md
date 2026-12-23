@@ -75,7 +75,7 @@
 需要 Node.js 22.12+（推荐 22 或 24 LTS）。克隆仓库后依次运行：
 
 ```bash
-git clone https://github.com/lxyhes/md-read.git
+git clone https://github.com/K7m2Q9x41/md-read.git
 cd md-read
 npm ci
 npm run dev
@@ -116,7 +116,7 @@ npm run tauri dev
 | macOS | `npm run package:macos` | `.app`、`.dmg` |
 | Linux / WSL | `npm run package:linux` | `.deb`、AppImage |
 
-默认输出目录为 `src-tauri/target/release/bundle/`，也可使用项目根目录的一键打包脚本。推送 `v*` 标签或手动运行工作流，可生成 Windows 与 macOS 的构建产物，详见 [Build desktop packages 工作流](https://github.com/lxyhes/md-read/actions/workflows/build-desktop.yml)。
+默认输出目录为 `src-tauri/target/release/bundle/`，也可使用项目根目录的一键打包脚本。推送 `v*` 标签或手动运行工作流，可生成 Windows 与 macOS 的构建产物，详见 [Build desktop packages 工作流](https://github.com/K7m2Q9x41/md-read/actions/workflows/build-desktop.yml)。
 
 <details>
 <summary>Linux 打包与安装</summary>
@@ -158,8 +158,8 @@ MOYUE_EVAL_OLLAMA=1 npm run test -- src/knowledgeSearch.evaluation.test.ts
 
 </details>
 
-欢迎用自己的 Markdown 文档试一遍。遇到问题时，附上复现步骤、系统信息与一小段脱敏示例，能帮我们更快定位，[提交 Issue](https://github.com/lxyhes/md-read/issues)。
+欢迎用自己的 Markdown 文档试一遍。遇到问题时，附上复现步骤、系统信息与一小段脱敏示例，能帮我们更快定位，[提交 Issue](https://github.com/K7m2Q9x41/md-read/issues)。
 
 ## 许可证
 
-项目仍处于开发阶段，许可证与发布方式尚未确定。如果你有建议，欢迎在 [Issue](https://github.com/lxyhes/md-read/issues) 中提出。
+项目仍处于开发阶段，许可证与发布方式尚未确定。如果你有建议，欢迎在 [Issue](https://github.com/K7m2Q9x41/md-read/issues) 中提出。

@@ -2,7 +2,7 @@
 name = "moyue-reader"
 version = "0.1.0"
 description = "Moyue desktop Markdown reader"
-authors = ["Moyue"]
+authors = ["K7m2Q9x41"]
 edition = "2021"
 
 [lib]
