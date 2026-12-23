@@ -20,7 +20,7 @@ defineProps<{
   activeRegionId?: string | null
   citedRegionId?: string
   focusedRegionId?: string | null
-  focusDistances?: ReadonlyMap<string, number>
+  focusedIndex?: number
   annotations?: ReadonlyMap<string, Annotation[]>
   themeMode?: ThemeManifest['mode']
   themeKey: string
@@ -40,10 +40,10 @@ const emit = defineEmits<{ focus: [region: ReaderRegion]; 'open-link': [url: str
       <div v-if="before" class="virtual-spacer" :style="{ height: `${before}px` }" aria-hidden="true" />
       <div class="virtual-regions">
         <RegionBlock v-for="region in regions" :key="region.id"
-          v-memo="[region, citedRegionId === region.id, activeRegionId === region.id, focusedRegionId === region.id, focusDistances?.get(region.id), annotations?.get(region.id), themeKey, themeMode, treeExpansionRequest, aiPreviews, actions]"
+          v-memo="[region, citedRegionId === region.id, activeRegionId === region.id, focusedRegionId === region.id, focusedIndex, annotations?.get(region.id), themeKey, themeMode, treeExpansionRequest, aiPreviews, actions]"
           :class="{ 'citation-target': citedRegionId === region.id }"
           :region="region" :annotations="annotations?.get(region.id)" :focused="focusedRegionId === region.id"
-          :active="activeRegionId === region.id" :focus-distance="focusDistances?.get(region.id)"
+          :active="activeRegionId === region.id" :focus-distance="focusedIndex == null ? 0 : Math.abs(region.index - focusedIndex)"
           :theme-mode="themeMode" :theme-key="themeKey" :tree-expansion-request="treeExpansionRequest" :ai-previews="aiPreviews"
           @focus="emit('focus', region)" @open-link="emit('open-link', $event)"
           @open-viewer="actions?.openViewer($event ?? region)" @copy-image="actions?.copyImage(region)"

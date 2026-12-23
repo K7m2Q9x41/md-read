@@ -459,3 +459,31 @@ it('inserts a table with Enter from the row count input', async () => {
     expect(source?.split('\n').filter(line => line.startsWith('|'))).toHaveLength(3)
   })
 })
+
+it('saves with the button and Ctrl+S when a live session predates the store index', async () => {
+  const pinia = createPinia()
+  const store = useReaderStore(pinia)
+  vi.spyOn(store, 'bootstrap').mockResolvedValue()
+  await store.addOpenedFiles([{ path: 'switch-origin.md', source: '# Old' }], { persist: false })
+  const host = document.body.appendChild(document.createElement('div'))
+  const app = createApp(App).use(pinia)
+  app.mount(host)
+  unmount = () => app.unmount()
+  const button = (label: string) => [...host.querySelectorAll('button')].find(el => el.textContent?.trim() === label)
+  await vi.waitFor(() => expect(button('编辑')).toBeDefined())
+  button('编辑')!.click()
+  await vi.waitFor(() => expect(host.querySelector('[data-test="editor"]')).not.toBeNull())
+  host.querySelector<HTMLButtonElement>('[aria-label="专注写作"]')!.click()
+  await nextTick()
+  Reflect.deleteProperty(store, 'documentById')
+  const input = host.querySelector<HTMLTextAreaElement>('[data-test="editor"]')!
+  for (const source of ['# Button', '# Shortcut']) {
+    input.value = source
+    input.dispatchEvent(new Event('input'))
+    await nextTick()
+    if (source === '# Button') button('保存')!.click()
+    else window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+    await vi.waitFor(() => expect(store.currentDocument?.source).toBe(source))
+    await vi.waitFor(() => expect(host.querySelector('.editor-save-state')?.textContent).toContain('已保存到应用'))
+  }
+})

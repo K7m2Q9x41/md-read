@@ -312,3 +312,19 @@ describe('restoring saved reader documents', () => {
     }
   })
 })
+
+it('indexes a large library once across repeated document switches', () => {
+  const store = useReaderStore()
+  const sample = parseMarkdown('sample.md', '# sample')
+  let reads = 0
+  store.documents = Array.from({ length: 2000 }, (_, i) => ({
+    ...sample, get id() { reads++; return String(i) },
+  }))
+  store.openDocumentIds = Array.from({ length: 100 }, (_, i) => String(1999 - i))
+  expect(store.openDocuments).toHaveLength(100)
+  for (const id of store.openDocumentIds) {
+    store.currentDocumentId = id
+    expect(store.currentDocument?.id).toBe(id)
+  }
+  expect(reads).toBe(2100)
+})

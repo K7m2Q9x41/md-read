@@ -32,6 +32,33 @@ export async function watchDirectoryPath(path: string, onChange: () => void): Pr
   return () => { stopped = true; globalThis.clearInterval(timer); stopNative() }
 }
 
+type FileCheck = (force?: boolean) => Promise<void>
+
+// Concurrent tabs in one folder share the native handle and fallback timer.
+function createFolderMonitor(folder: string) {
+  const files = new Map<string, Set<FileCheck>>()
+  const checkAll = (force: boolean) => {
+    for (const checks of files.values()) for (const check of checks) void check(force)
+  }
+  const ready = (async () => {
+    let stop = () => {}
+    let interval = 30_000
+    try {
+      stop = await watch(folder, event => {
+        if (typeof event.type === 'object' && 'access' in event.type) return
+        if (!event.paths.length) return checkAll(true)
+        for (const key of new Set(event.paths.map(assetKey))) {
+          for (const check of files.get(key) ?? []) void check(true)
+        }
+      }, { delayMs: 700 })
+    } catch { interval = 1500 }
+    const timer = globalThis.setInterval(() => checkAll(false), interval)
+    return () => { globalThis.clearInterval(timer); stop() }
+  })()
+  return { files, ready }
+}
+const folderMonitors = new Map<string, ReturnType<typeof createFolderMonitor>>()
+
 export async function watchMarkdownPath(path: string, onChange: () => void): Promise<(() => void) | null> {
   if (!isTauri()) return null
   const directory = dirnameOf(path)
@@ -60,18 +87,25 @@ export async function watchMarkdownPath(path: string, onChange: () => void): Pro
       if (pending) { pending = false; void check(true) }
     }
   }
-  let stopNative = () => {}
-  let interval = 30_000
-  try {
-    stopNative = await watch(directory || path, event => {
-      if (typeof event.type === 'object' && 'access' in event.type) return
-      if (!event.paths.length || event.paths.some(changed => assetKey(changed) === assetKey(path))) void check(true)
-    }, { delayMs: 700 })
-  } catch { interval = 1500 }
+  const folder = directory || path
+  const monitor = folderMonitors.get(folder) ?? createFolderMonitor(folder)
+  folderMonitors.set(folder, monitor)
+  const key = assetKey(path)
+  const checks = monitor.files.get(key) ?? new Set<FileCheck>()
+  monitor.files.set(key, checks)
+  checks.add(check)
+  const stop = await monitor.ready
   await check()
-  // A missed native event only needs a metadata check, not another full read.
-  const timer = globalThis.setInterval(() => { void check() }, interval)
-  return () => { stopped = true; globalThis.clearInterval(timer); stopNative() }
+  return () => {
+    if (stopped) return
+    stopped = true
+    checks.delete(check)
+    if (!checks.size) monitor.files.delete(key)
+    if (!monitor.files.size) {
+      folderMonitors.delete(folder)
+      stop()
+    }
+  }
 }
 
 export function resolveMarkdownAssetUrl(markdownPath: string, url: string, browserAssets?: BrowserAssetMap): string {
@@ -118,17 +152,21 @@ export async function createTauriAssetMap(markdownPath: string, urls: Iterable<s
 export async function createRemoteAssetMap(urls: Iterable<string>): Promise<Record<string, string>> {
   if (!isTauri()) return {}
   const candidates = [...new Set(urls)].filter(isSupportedRemoteImage)
-  const entries = await Promise.all(candidates.map(async (url) => {
-    try {
-      const result = await invoke<{ bytes: number[]; mime: string }>('read_remote_image', { url })
-      const bytes = Uint8Array.from(result.bytes)
-      return [url, URL.createObjectURL(new Blob([bytes], { type: result.mime || 'image/jpeg' }))] as const
-    } catch (error) {
-      console.warn(`无法缓存远程图片（${remoteImageLogTarget(url)}）`, error instanceof Error ? error.message : String(error))
-      return null
+  const assets: Record<string, string> = {}
+  const queue = candidates.values()
+  async function loadImages() {
+    for (const url of queue) {
+      try {
+        const result = await invoke<{ bytes: number[]; mime: string }>('read_remote_image', { url })
+        const bytes = Uint8Array.from(result.bytes)
+        assets[url] = URL.createObjectURL(new Blob([bytes], { type: result.mime || 'image/jpeg' }))
+      } catch (error) {
+        console.warn(`无法缓存远程图片（${remoteImageLogTarget(url)}）`, error instanceof Error ? error.message : String(error))
+      }
     }
-  }))
-  return Object.fromEntries(entries.filter((entry): entry is readonly [string, string] => Boolean(entry)))
+  }
+  await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, loadImages))
+  return assets
 }
 
 export function remoteImageLogTarget(value: string): string {

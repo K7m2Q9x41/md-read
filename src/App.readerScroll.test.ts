@@ -117,6 +117,14 @@ it('updates the mounted regions after a large scroll jump before the next animat
     expect(mounted(0)).not.toBeNull()
     expect(mounted(180)).toBeNull()
 
+    const mountedCount = () => viewport.querySelectorAll('.virtual-regions > [data-region-id]').length
+    const beforeScroll = mountedCount()
+    expect(beforeScroll).toBeGreaterThan(0)
+    viewport.scrollTop = 250
+    viewport.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(mountedCount()).toBe(beforeScroll)
+
     viewport.scrollTop = 12_000
     viewport.dispatchEvent(new Event('scroll'))
     await nextTick()

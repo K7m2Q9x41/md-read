@@ -159,6 +159,15 @@ const clipboardImportActions: ClipboardImportAction[] = [
 ]
 const store = useReaderStore()
 
+// A running Pinia instance can predate a hot update of the reader store.
+function lookupReaderDocument(id?: string | null) {
+  if (id == null) return undefined
+  if (store.currentDocument?.id === id) return store.currentDocument
+  return typeof store.documentById === 'function'
+    ? store.documentById(id)
+    : store.documents.find(doc => doc.id === id)
+}
+
 const componentTheme = computed(() => {
   const { tokens, manifest } = store.activeTheme
   const color = tokens.color
@@ -810,7 +819,7 @@ const searchPattern = computed(() => {
 })
 const searchPatternError = computed(() => Boolean(searchNeedle.value.trim()) && !searchPattern.value)
 const activeViewerRegion = computed(() => viewer.value?.region ?? null)
-const viewerDocument = computed(() => store.documents.find(document => document.id === activeViewerRegion.value?.documentId))
+const viewerDocument = computed(() => lookupReaderDocument(activeViewerRegion.value?.documentId))
 const currentProgress = computed(() => store.currentDocument ? store.progress[store.currentDocument.id] : undefined)
 const currentDocumentFileName = computed(() => store.currentDocument ? fileNameOf(store.currentDocument.path) : '')
 const currentAnnotations = computed(() => store.annotations.slice().sort((a, b) => b.createdAt - a.createdAt))
@@ -950,7 +959,7 @@ const knowledgeCitationPreview = computed(() => {
   if (!selection) return null
   const citation = activeKnowledgeMessages.value.find(message => message.id === selection.messageId)?.citations.find(item => item.index === selection.index)
   if (!citation) return null
-  const document = store.documents.find(item => item.id === citation.documentId)
+  const document = lookupReaderDocument(citation.documentId)
   return { citation, chapter: citationChapter(citation, document), state: citationState(citation, store.documents), ...knowledgeCitationContext(citation, document) }
 })
 watch([activeKnowledgeConversationId, view], ([id], [previousId]) => {
@@ -1631,13 +1640,19 @@ const { observeRenderedRegionSizes, observeReaderLayout } = useReaderMeasurement
 const virtualLayout = computed(() => buildRegionLayout(readerRegions.value, virtualMeasuredHeights.value,
   compactCourseOutline.value && store.mode !== 'focus' ? 4 : 8, virtualPairs.value))
 const virtualRange = computed<{ start: number; end: number; before: number; after: number; regions: readonly ReaderRegion[] }>((previous) => {
+  if (!virtualizedReader.value) {
+    const regions = readerRegions.value
+    return { start: 0, end: regions.length, before: 0, after: 0, regions }
+  }
   const layout = virtualLayout.value
-  if (!virtualizedReader.value || !layout.regions.length) return { start: 0, end: layout.regions.length, before: 0, after: 0, regions: layout.regions }
   const viewportHeight = virtualViewportHeight.value || readerViewport.value?.clientHeight || 720
-  // Estimated blocks can shrink when they are measured, so render extra runway on both sides.
-  const overscan = Math.max(1800, viewportHeight * 4)
-  const top = Math.max(0, virtualScrollTop.value - overscan)
-  const bottom = virtualScrollTop.value + viewportHeight + overscan
+  // Move the render window in half-screen steps instead of mounting a row
+  // on every small scroll. Keep extra space for estimated heights and jumps.
+  const step = Math.max(320, Math.floor(viewportHeight / 2))
+  const anchor = Math.floor(virtualScrollTop.value / step) * step
+  const overscan = Math.max(1200, viewportHeight * 2)
+  const top = Math.max(0, anchor - overscan)
+  const bottom = anchor + step + viewportHeight + overscan
   const { start, end } = includeImagePartners(layout.regions,
     Math.max(0, findVirtualIndex(layout, top) - 1),
     Math.min(layout.regions.length, findVirtualIndex(layout, bottom) + 2))
@@ -1648,14 +1663,10 @@ const virtualRange = computed<{ start: number; end: number; before: number; afte
     && previous.regions.every((region, index) => region === layout.regions[start + index])) return previous
   return { start, end, before, after, regions: layout.regions.slice(start, end) }
 })
-const focusDistanceByRegion = computed(() => {
-  const focusedIndex = readerRegions.value.findIndex((region) => region.id === store.focusedRegionId)
-  return new Map(readerRegions.value.map((region, index) => [region.id, focusedIndex < 0 ? 0 : Math.abs(index - focusedIndex)]))
-})
-const focusPosition = computed(() => {
-  const index = readerRegions.value.findIndex((region) => region.id === store.focusedRegionId)
-  return index < 0 ? '' : `${index + 1} / ${readerRegions.value.length}`
-})
+const focusedIndex = computed(() => store.focusedRegionId
+  ? readingRegionsById.value.get(store.focusedRegionId)?.index : undefined)
+const focusPosition = computed(() => focusedIndex.value === undefined
+  ? '' : (focusedIndex.value + 1) + ' / ' + readerRegions.value.length)
 function isTauriRuntime() { return tauriIsTauri() }
 async function openExternalLink(url: string, sourceDocument = store.currentDocument) {
   const normalized = url.trim()
@@ -2116,12 +2127,12 @@ function protectUnsavedEditor(event: BeforeUnloadEvent) {
 
 function showConflict(comparison = false) {
   const other = comparison ? comparisonDraft.value : undefined
-  const doc = comparison ? other?.document : store.documents.find(item => item.id === editorDocumentId.value)
+  const doc = comparison ? other?.document : lookupReaderDocument(editorDocumentId.value)
   if (!doc || conflictView.value) return
   conflictView.value = {
     title: doc.title || '文档',
     draft: other ? preserveLineEndings(other.source, other.baseline) : editorSourceForSave.value,
-    read: () => readEditableSource(store.documents.find(item => item.id === doc.id) ?? doc),
+    read: () => readEditableSource(lookupReaderDocument(doc.id) ?? doc),
   }
 }
 function onConflictCopySaved(path: string) {
@@ -2247,7 +2258,7 @@ function isRealDocumentPath(path: string) {
 
 function saveEditor() {
   if (editorConflict.value && editorOpen.value) return showConflict()
-  const document = store.documents.find(item => item.id === editorDocumentId.value)
+  const document = lookupReaderDocument(editorDocumentId.value)
   if (!document || !editorOpen.value || editorSaving.value || filePathKey(document.path) === filesystemMovingSource.value) return
   saveIssue.value = undefined
   editorSaveTask.value = persistEditorChanges(document).finally(() => { editorSaveTask.value = null })
@@ -3327,7 +3338,7 @@ function toggleTableEditorColumn(column: number) {
 
 async function saveTableEditor() {
   const editor = tableEditor.value
-  const document = editor?.draft ? store.currentDocument : store.documents.find(item => item.id === editor?.documentId)
+  const document = editor?.draft ? store.currentDocument : lookupReaderDocument(editor?.documentId)
   if (!editor || !document || tableEditorSaving.value) return
   if (tableEditorState.value === editor.initialState) {
     closeTableEditor()
@@ -3924,7 +3935,7 @@ async function replaceSearchMatches() {
 }
 
 async function toggleTask(region: ReaderRegion) {
-  const document = store.documents.find(item => item.id === region.documentId)
+  const document = lookupReaderDocument(region.documentId)
   if (!document || isEditingDocument(document) || region.type !== 'list') return
   const original = document.source.slice(region.sourceStart, region.sourceEnd)
   if (!/\[[ xX]\]/.test(original)) return
@@ -4087,7 +4098,7 @@ function updateKnowledgeConversation(id: string, update: (current: KnowledgeConv
 }
 function renameReaderDocument(id: string, nextPath: string, nextSource?: string) {
   return queueKnowledgeWrite(async () => {
-    const previous = store.documents.find(document => document.id === id)
+    const previous = lookupReaderDocument(id)
     const next = await store.renameDocument(id, nextPath, nextSource)
     if (!previous || !next || previous.id === next.id) return next
     if (editorOpen.value && editorDocumentId.value === id) {
@@ -6600,7 +6611,7 @@ async function reloadDocumentFromDisk(path: string, quiet = false): Promise<Know
       if (isCurrent && !quiet) setFileSyncState(editorConflict.value ? 'error' : 'idle')
       return editorConflict.value ? 'conflict' : 'ready'
     }
-    const latest = store.documents.find(document => document.id === current.id)
+    const latest = lookupReaderDocument(current.id)
     if (!latest) return 'missing'
     const reloaded = latest.sourceHash === current.sourceHash && source !== latest.source
     if (!reloaded) {
@@ -6623,6 +6634,7 @@ async function reloadDocumentFromDisk(path: string, quiet = false): Promise<Know
   }
 }
 function stopAllDocumentWatchers() {
+  documentWatchRequest++
   for (const stop of documentWatchers.values()) stop()
   documentWatchers.clear()
   for (const timer of documentReloadTimers.values()) window.clearTimeout(timer)
@@ -6633,9 +6645,14 @@ async function syncDocumentWatchers() {
   const documents = store.openDocuments.filter((document) => !['欢迎开始 · Moyue.md', '当前工作区'].includes(document.path))
   const paths = new Map(documents.map((document) => [filePathKey(document.path), document.path]))
   for (const [key, stop] of documentWatchers) {
-    if (!paths.has(key)) { stop(); documentWatchers.delete(key) }
+    if (paths.has(key)) continue
+    stop()
+    documentWatchers.delete(key)
+    window.clearTimeout(documentReloadTimers.get(key))
+    documentReloadTimers.delete(key)
   }
   for (const [key, path] of paths) {
+    if (request !== documentWatchRequest) return
     if (documentWatchers.has(key)) continue
     try {
       const unwatch = await watchMarkdownPath(path, () => scheduleDocumentReload(path))
@@ -6652,7 +6669,7 @@ function fileStatus(file: { documentId?: string }) {
   if (!file.documentId) return '点击打开'
   if (store.currentDocumentId === file.documentId) return '正在阅读'
   if (showSecondDocument.value && comparisonDocumentId.value === file.documentId) return '正在对照'
-  const document = store.documents.find(item => item.id === file.documentId)
+  const document = lookupReaderDocument(file.documentId)
   const count = document?.regionCount ?? document?.regions.length
   return count ? `${count} 个阅读区域` : '点击打开'
 }
@@ -8313,7 +8330,7 @@ export type SettingsBindings = typeof settingsBindings
                 <ReaderMarkdown v-if="readerDisplayMode === 'markdown' || readerDisplayMode === 'split'"
                   :cited-region-id="citedRegionId"
                   :regions="virtualRange.regions" :virtualized="virtualizedReader" :before="virtualRange.before" :after="virtualRange.after"
-                  :active-region-id="store.activeRegionId" :focused-region-id="store.focusedRegionId" :focus-distances="focusDistanceByRegion"
+                  :active-region-id="store.activeRegionId" :focused-region-id="store.focusedRegionId" :focused-index="focusedIndex"
                   :annotations="currentAnnotationsByRegion" :tree-expansion-request="readerTreeExpansionRequest"
                   :theme-mode="store.activeTheme?.manifest.mode" :theme-key="`${store.mode}-${store.activeThemeId}`"
                   :ai-previews="aiWebPreviews" :actions="readerMarkdownActions" @focus="focusRegion" @open-link="openExternalLink" />

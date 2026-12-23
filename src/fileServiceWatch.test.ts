@@ -96,3 +96,34 @@ describe('directory watcher', () => {
     stop?.()
   })
 })
+
+it('shares a native watch across 50 tabs and releases it after the last close', async () => {
+  vi.useFakeTimers()
+  const stopNative = vi.fn()
+  watch.mockResolvedValue(stopNative)
+  stat.mockResolvedValue({ size: 1, mtime: new Date(1) })
+  readTextFile.mockResolvedValue('a')
+  const { watchMarkdownPath } = await import('./fileService')
+  const stops = await Promise.all(Array.from({ length: 50 }, (_, i) =>
+    watchMarkdownPath('C:/stress/' + i + '.md', vi.fn())))
+  try {
+    expect(watch).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(1)
+    const notify = watch.mock.calls[0][1]
+    readTextFile.mockClear().mockResolvedValue('b')
+    notify({ paths: ['C:/stress/9.md', 'C:/stress/9.md'] })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(readTextFile).toHaveBeenCalledExactlyOnceWith('C:/stress/9.md')
+    stops.slice(1).forEach(stop => stop?.())
+    expect(stopNative).not.toHaveBeenCalled()
+    notify({ paths: ['C:/stress/9.md', 'C:/stress/0.md'] })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(readTextFile).toHaveBeenCalledTimes(2)
+    expect(readTextFile).toHaveBeenLastCalledWith('C:/stress/0.md')
+    stops[0]?.()
+    expect(stopNative).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    stops.forEach(stop => stop?.())
+  }
+})

@@ -64,3 +64,24 @@ describe('local Markdown asset boundaries', () => {
     expect(resolveMarkdownAssetUrl('pasted.md', 'C:/Users/Laobool/private/secret.webp')).toBe('')
   })
 })
+
+it('bounds concurrent remote image reads and keeps every image', async () => {
+  const { createRemoteAssetMap } = await import('./fileService')
+  let active = 0
+  let peak = 0
+  vi.mocked(invoke).mockImplementation(async () => {
+    peak = Math.max(peak, ++active)
+    await Promise.resolve()
+    active--
+    return { bytes: [1], mime: 'image/png' }
+  })
+  const urls = Array.from({ length: 60 }, (_, i) => 'https://mmbiz.qpic.cn/' + i)
+  const assets = await createRemoteAssetMap(urls)
+  try {
+    expect(Object.keys(assets)).toHaveLength(60)
+    expect(peak).toBeLessThanOrEqual(4)
+  } finally {
+    Object.values(assets).forEach(url => URL.revokeObjectURL(url))
+    vi.mocked(invoke).mockReset()
+  }
+})
