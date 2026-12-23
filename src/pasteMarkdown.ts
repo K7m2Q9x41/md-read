@@ -1,6 +1,20 @@
-type ClipboardDocument = Document
+import {
+  clipboardCodeCardLanguage, renderCodeBlock, readClipboardStep, clipboardStepsMarkdown,
+  isClipboardImageLink, isLikelyProseBlock, isWordClipboardHtml, stripDecorativeHeadingStars,
+  repairSplitClipboardSteps, normalizeMarkdown, stripAccidentalClipboardIndent,
+  normalizeArticleSections, promoteClipboardImageLinks, formatPastedText, type ClipboardFormat,
+  repairWechatLinks, formatClipboardJson,
+} from './pasteText'
 
-export type ClipboardFormat = 'default' | 'baidu-netdisk-ai' | 'wechat-article'
+export {
+  type ClipboardFormat, isWordClipboardHtml, formatClipboardJson, clipboardCodeCardLanguage,
+  readClipboardStep, clipboardStepsMarkdown, isLikelyProseBlock, isClipboardImageLink,
+  promoteClipboardImageLinks, normalizeTimestampedHeadings, formatPastedText,
+  normalizeMixedOrderedListSource, suggestPastedMarkdownName, formatClipboardImage,
+  repairWechatLinks,
+} from './pasteText'
+
+type ClipboardDocument = Document
 
 function inlineText(value: string, node?: Node) {
   let element = node?.parentElement ?? null
@@ -30,7 +44,7 @@ function attributeUrl(element: HTMLElement | null, names: string[]) {
 }
 
 function imageUrl(element: HTMLElement | null) {
-  return attributeUrl(element, ['data-markdown-src', 'data-src', 'data-actualsrc', 'data-original', 'data-original-src', 'data-image-src', 'data-lazy-src', 'data-url', 'src'])
+  return attributeUrl(element, ['data-markdown-src', 'data-original-src', 'data-original', 'data-actualsrc', 'data-src', 'data-image-src', 'data-lazy-src', 'data-url', 'src'])
 }
 
 function imageAlt(element: HTMLElement | null) {
@@ -107,19 +121,6 @@ function isBold(element: HTMLElement) {
   return /^(?:STRONG|B)$/.test(element.tagName) || hasStyle(element, /font-weight\s*:\s*(?:bold|[6-9]00)/i)
 }
 
-function renderCodeBlock(source: string, language = 'plain') {
-  const value = source.replace(/\r\n?/g, '\n').replace(/^\n|\n$/g, '')
-  if (!value.trim()) return ''
-  const fence = value.includes('```') ? '~~~' : '```'
-  return `${fence}${language}\n${value}\n${fence}\n\n`
-}
-
-export function clipboardCodeCardLanguage(chrome: string, label: string): string {
-  const language = label.trim().toLowerCase()
-  if (!/^[●•·](?:\s*[●•·]){2}$/.test(chrome.trim())) return ''
-  return /^(?:bash|sh|shell|zsh|fish|powershell|ps1|cmd|batch|javascript|js|typescript|ts|python|py|go|rust|java|json|yaml|toml|sql|html|css|xml|diff|text|plain|plaintext)$/.test(language) ? language : ''
-}
-
 function restoreWechatCodeCards(source: string) {
   const lines = source.split('\n')
   const result: string[] = []
@@ -150,17 +151,6 @@ function restoreWechatCodeCards(source: string) {
     result.push(line)
   }
   return result.join('\n')
-}
-
-export function readClipboardStep(line: string) {
-  const match = line.trim().match(/^(?:(?:\\?\*){2})?([1-9]\d?)[ \t]*(?:\\?\*){2,8}([^*\\\n：:]{1,80}?)(?:\\?\*){0,8}[ \t]*([：:])(?:\\?\*){0,8}[ \t]*(\S[^\n]*)$/)
-  if (!match?.[2].trim()) return null
-  const [, number, label, colon, description] = match
-  return { number: Number(number), content: `**${label.trim()}**${colon} ${description}` }
-}
-
-export function clipboardStepsMarkdown(items: NonNullable<ReturnType<typeof readClipboardStep>>[]) {
-  return ['> [!STEPS]', '>', ...items.map(({ number, content }) => `> ${number}. ${content}`)].join('\n')
 }
 
 function restoreClipboardStepCards(source: string) {
@@ -201,30 +191,8 @@ function restoreClipboardStepCards(source: string) {
   return result.join('\n')
 }
 
-export function isLikelyProseBlock(value: string) {
-  const text = value.replace(/\u00a0/g, ' ').trim()
-  const lines = text.split(/\r?\n/).filter((line) => line.trim())
-  if (lines.length < 2) return false
-  const visibleCharacters = Array.from(text).filter((character) => !/\s/.test(character)).length
-  const proseCharacters = (text.match(/[\u3400-\u9fff]/g) ?? []).length
-  const codeSignals = /[{}]|=>|<\/?[a-z][^>]*>|\b(?:const|let|function|import|select|from|class)\b/i.test(text)
-  return proseCharacters >= 12 && proseCharacters / Math.max(visibleCharacters, 1) >= 0.35 && !codeSignals
-}
-
 function isPlainTextLanguage(language: string) {
   return /^(?:plain|plaintext|text|txt)$/i.test(language.trim())
-}
-
-function stripDecorativeHeadingStars(value: string) {
-  let inFence = false
-  return value.split('\n').map((line) => {
-    const trimmed = line.trimStart()
-    if (/^(?:```|~~~)/.test(trimmed)) {
-      inFence = !inFence
-      return line
-    }
-    return inFence ? line : line.replace(/^((?:#{1,6}[ \t]*)?)\*{4}(?=\s*\d)/, '$1')
-  }).join('\n')
 }
 
 function isSimpleCodeCandidate(element: HTMLElement) {
@@ -235,15 +203,21 @@ function isSimpleCodeCandidate(element: HTMLElement) {
   return children.every((child) => ['br', 'span'].includes(child.tagName.toLowerCase()))
 }
 
-function inline(node: Node): string {
+function inline(node: Node, inheritedBold = false): string {
   if (node.nodeType === Node.TEXT_NODE) return inlineText(node.textContent ?? '', node)
   if (node.nodeType !== Node.ELEMENT_NODE) return ''
   const element = node as HTMLElement
-  const content = () => Array.from(element.childNodes).map(inline).join('')
+  const bold = isBold(element)
+  const content = () => Array.from(element.childNodes).map((child) => inline(child, inheritedBold || bold)).join('')
+  const boldContent = () => {
+    const text = content().trim()
+    if (!text || inheritedBold) return text
+    return text.split(/(\n{2,})/).map((part) => part.trim() ? `**${part.trim()}**` : part).join('')
+  }
   switch (element.tagName.toLowerCase()) {
     case 'br': return '\n\n'
     case 'strong':
-    case 'b': return `**${content().trim()}**`
+    case 'b': return boldContent()
     case 'em':
     case 'i': return `*${content().trim()}*`
     case 's':
@@ -272,7 +246,7 @@ function inline(node: Node): string {
     case 'style':
     case 'noscript': return ''
     default: {
-      if (hasStyle(element, /font-weight\s*:\s*(?:bold|[6-9]00)/i)) return `**${content().trim()}**`
+      if (bold) return boldContent()
       if (hasStyle(element, /font-style\s*:\s*italic/i)) return `*${content().trim()}*`
       if (hasStyle(element, /text-decoration(?:-line)?\s*:\s*[^;]*line-through/i)) return `~~${content().trim()}~~`
       return content()
@@ -297,7 +271,7 @@ function renderTable(table: HTMLTableElement) {
   ].join('\n')
 }
 
-function renderList(list: HTMLElement, depth = 0): string {
+function renderList(list: HTMLElement, indentation = ''): string {
   const ordered = list.tagName.toLowerCase() === 'ol'
   const start = ordered ? Number(list.getAttribute('start') ?? 1) || 1 : 1
   const items = Array.from(list.children).filter((child): child is HTMLElement => child.tagName.toLowerCase() === 'li')
@@ -305,11 +279,77 @@ function renderList(list: HTMLElement, depth = 0): string {
     const nested = Array.from(item.children).filter((child) => ['ul', 'ol'].includes(child.tagName.toLowerCase())) as HTMLElement[]
     const content = Array.from(item.childNodes).filter((child) => !(child.nodeType === Node.ELEMENT_NODE && ['ul', 'ol'].includes((child as HTMLElement).tagName.toLowerCase()))).map((child) => child.nodeType === Node.ELEMENT_NODE ? render(child as HTMLElement) : inline(child)).join('').trim()
     const prefix = ordered ? `${start + index}. ` : '- '
-    const indentation = '  '.repeat(depth)
-    const nestedMarkdown: string = nested.map((child) => renderList(child, depth + 1)).filter(Boolean).join('\n')
-    const indentedContent = content.replace(/\n/g, `\n${indentation}${' '.repeat(prefix.length)}`)
+    const continuation = indentation + ' '.repeat(prefix.length)
+    const nestedMarkdown: string = nested.map((child) => renderList(child, continuation)).filter(Boolean).join('\n')
+    const indentedContent = content.replace(/\n/g, `\n${continuation}`)
     return `${indentation}${prefix}${indentedContent}${nestedMarkdown ? `\n${nestedMarkdown}` : ''}`
   }).join('\n')
+}
+
+function prepareWordClipboard(body: HTMLElement) {
+  const document = body.ownerDocument
+  for (const paragraph of body.querySelectorAll<HTMLElement>('p')) {
+    const style = paragraph.getAttribute('style') ?? ''
+    const outline = style.match(/\bmso-outline-level\s*:\s*([1-6])\b/i)?.[1]
+    const heading = outline ?? paragraph.className.match(/\bMsoHeading([1-6])\b/i)?.[1]
+      ?? (paragraph.classList.contains('MsoTitle') ? '1' : '')
+    if (!heading) continue
+    const element = document.createElement(`h${heading}`)
+    element.append(...paragraph.childNodes)
+    paragraph.replaceWith(element)
+  }
+
+  for (const parent of [body, ...body.querySelectorAll<HTMLElement>('div, section, td, th')]) {
+    const levels: { id: string; level: number; list: HTMLElement; item: HTMLElement; next: number }[] = []
+    for (const paragraph of Array.from(parent.children)) {
+      const match = paragraph.matches('p') && paragraph.getAttribute('style')?.match(/\bmso-list\s*:\s*(l\d+)\s+level(\d+)(?:\s+(lfo\d+))?/i)
+      const marker = match && paragraph.querySelector('[style*="mso-list" i][style*="Ignore" i]')
+      const label = marker ? marker.textContent?.trim() ?? '' : ''
+      const number = label.match(/^(\d{1,9})[.)、]$/)?.[1]
+      const tag = number ? 'ol' : 'ul'
+      if (!match || !marker || (!number && !/^[•◦▪▫●○■□·§o\uf000-\uf0ff]$/.test(label))) {
+        levels.length = 0
+        continue
+      }
+
+      const id = `${match[1]}:${match[3] ?? ''}`
+      const level = Number(match[2])
+      while (levels.length && levels[levels.length - 1].level > level) levels.pop()
+      let current = levels[levels.length - 1]
+      const nested = current && current.level < level
+      if (current && !nested && (current.id !== id || current.list.localName !== tag || (number && current.next !== Number(number)))) {
+        levels.pop()
+        current = levels[levels.length - 1]
+      }
+      const item = document.createElement('li')
+      if (!current || current.level !== level) {
+        const list = document.createElement(tag)
+        if (number) list.setAttribute('start', number)
+        if (current) current.item.append(list)
+        else paragraph.before(list)
+        current = { id, level, list, item, next: 0 }
+        levels.push(current)
+      }
+      marker.remove()
+      item.append(...paragraph.childNodes)
+      current.list.append(item)
+      current.item = item
+      current.next = Number(number) + 1
+      paragraph.remove()
+    }
+  }
+
+  for (const paragraph of body.querySelectorAll('td > p + p, th > p + p')) {
+    paragraph.before(document.createElement('br'))
+  }
+  for (const parent of body.querySelectorAll('div, section, td, th')) {
+    for (const child of Array.from(parent.childNodes)) {
+      if (child.nodeType !== Node.TEXT_NODE || child.textContent?.trim()) continue
+      const blockTags = 'p, h1, h2, h3, h4, h5, h6, ul, ol, table, div, section, br'
+      if ((child.previousSibling as Element | null)?.matches?.(blockTags)
+        || (child.nextSibling as Element | null)?.matches?.(blockTags)) child.remove()
+    }
+  }
 }
 
 function classAndId(element: HTMLElement) {
@@ -447,125 +487,8 @@ function render(node: HTMLElement): string {
   return inline(node)
 }
 
-function normalizeMarkdown(value: string) {
-  const lines = value.replace(/\r\n?/g, '\n').split('\n')
-  const result: string[] = []
-  let inFence = false
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (/^(?:```|~~~)/.test(trimmed)) inFence = !inFence
-    if (!inFence && !trimmed && result[result.length - 1] === '') continue
-    result.push(line.replace(/[ \t]+$/g, ''))
-  }
-  return result.join('\n').trim()
-}
-
 function hasMarkdownSyntax(value: string) {
   return /(?:^|\n)\s*(?:#{1,6}\s|[-*+]\s|[•◦▪]\s|\d+[.)]\s|>\s|```|~~~)|\*\*[^*\n]+\*\*|__[^_\n]+__|\[[^\]\n]+\]\([^\n)]+\)|`[^`\n]+`/m.test(value)
-}
-
-export function isClipboardImageLink(label: string, target: string) {
-  const imageLabel = /^(?:image|图片|图像|截图)(?:\s*\d+)?$/i.test(label.trim())
-  if (!imageLabel) return false
-  const value = target.trim().replace(/^<|>$/g, '')
-  return /\.(?:avif|bmp|gif|jiff?|jfif|jpe?g|png|svg|webp)(?:[?#].*)?$/i.test(value) || /(?:^|[./_-])(?:img|image|preview)(?:[./?_-]|$)/i.test(value)
-}
-
-export function promoteClipboardImageLinks(value: string) {
-  return value.split('\n').map((line) => line.replace(/^(\s*)\[([^\]\n]+)\]\((<[^>\n]+>|[^)\n]+)\)(\s*)$/, (match, indent: string, label: string, target: string, trailing: string) => {
-    return isClipboardImageLink(label, target) ? `${indent}![${label}](${target})${trailing}` : match
-  })).join('\n')
-}
-
-function stripAccidentalClipboardIndent(value: string) {
-  const lines = value.replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').split('\n')
-  const contentLines = lines.filter((line) => line.trim())
-  if (!contentLines.length || lines.some((line) => /^\s*(?:```|~~~)/.test(line))) return value
-
-  const indentation = contentLines.map((line) => line.match(/^[ \t]*/)?.[0].length ?? 0)
-  const commonIndent = Math.min(...indentation)
-  const proseLines = contentLines.filter((line) => /[\u3400-\u9fff]/.test(line)).length
-  if (commonIndent < 4 || proseLines < Math.ceil(contentLines.length / 2)) return value
-
-  return lines.map((line) => line.slice(Math.min(commonIndent, line.match(/^[ \t]*/)?.[0].length ?? 0))).join('\n')
-}
-
-function isArticleSectionHeading(value: string) {
-  const heading = value.replace(/^(?:\*\*|__)|(?:\*\*|__)$/g, '').trim()
-  const compact = heading.replace(/\s+/g, '')
-  return /^[\u3400-\u9fffA-Za-z0-9+&·“”"（）()、\s]{2,16}(?:层|阶段|方向|机制|部分|设计)[：:]\S{4,}/.test(heading)
-    || (compact.length >= 10 && /[：:]|(?:收入|玩家|方向|方案|原则|判断|优势|结果|问题|目标|逻辑|盘子|收费站)$/.test(heading))
-}
-
-function mergeAdjacentArticleHeadingSpans(value: string) {
-  return value.replace(/\*\*([^*\n]+)\*\*(\s*)\*\*([^*\n]+)\*\*/g, (match, first, gap, second) => {
-    const combined = `**${first}${gap}${second}**`
-    return isArticleSectionHeading(combined) ? combined : match
-  })
-}
-
-function normalizeArticleSections(value: string) {
-  let inFence = false
-  const lines = value.split('\n')
-  const result: string[] = []
-  const imageCaptionStart = /^!\[.*\]\(.*\)\\$/
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (/^(?:```|~~~)/.test(trimmed)) {
-      inFence = !inFence
-      result.push(line)
-      continue
-    }
-    if (inFence || !trimmed) {
-      result.push(line)
-      continue
-    }
-    if (imageCaptionStart.test(trimmed) || (imageCaptionStart.test(result[result.length - 1] ?? '') && /^\*.+\*$/.test(trimmed))) {
-      result.push(line)
-      continue
-    }
-
-    // Existing Markdown list items already have a hierarchy. Rewriting bold
-    // spans inside them as section headings breaks nested lists and links.
-    // Explicit headings and quoted blocks also need to keep their line structure.
-    if (/^(?:[ \t]{2,}|\s*(?:>|#{1,6}\s+|[-+*]\s+|\d+[.)]\s+))/.test(line)) {
-      result.push(line)
-      continue
-    }
-
-    const candidateLine = mergeAdjacentArticleHeadingSpans(line)
-    const strongHeading = Array.from(candidateLine.matchAll(/(?:\*\*|__)([^\n]+?)(?:\*\*|__)/g)).find((match) => match[0].trim() === candidateLine.trim() || isArticleSectionHeading(match[0]))
-    if (strongHeading) {
-      const before = candidateLine.slice(0, strongHeading.index).trim()
-      const heading = strongHeading[0].trim()
-      const after = candidateLine.slice(strongHeading.index + strongHeading[0].length).trim()
-      if (before) result.push(before, '')
-      if (!before && !after) result.push('')
-      result.push(heading)
-      if (after) result.push('', after)
-      if (!before && !after) result.push('')
-      continue
-    }
-    if (isArticleSectionHeading(trimmed)) result.push('', line.trim(), '')
-    else result.push(line)
-  }
-  return normalizeMarkdown(result.join('\n'))
-}
-
-function normalizeTimestampedHeadings(value: string) {
-  let inFence = false
-  return value.split('\n').map((line) => {
-    const trimmed = line.trim()
-    if (/^(?:```|~~~)/.test(trimmed)) {
-      inFence = !inFence
-      return line
-    }
-    if (inFence || /^(?:>|#{1,6}\s+)/.test(trimmed)) return line
-    const match = trimmed.match(/^(.+?)\s+(\d{1,2}:\d{2}(?::\d{2})?)$/)
-    const title = match?.[1]?.trim() ?? ''
-    if (!match || !title || title.length > 48 || !/[\u3400-\u9fff]/.test(title) || /[。！？!?]$/.test(title)) return line
-    return `**${title} ${match[2]}**`
-  }).join('\n')
 }
 
 function clipboardHtmlMatchesPlainText(html: string, text: string) {
@@ -577,15 +500,6 @@ function clipboardHtmlMatchesPlainText(html: string, text: string) {
     .replace(/&(?:nbsp|amp|lt|gt|quot|#\d+|#x[\da-f]+);/gi, ' ')
     .replace(/\s+/g, '')
   return visible.includes(plain)
-}
-
-function clipboardImagesMarkdown(html: string) {
-  if (!html.trim() || typeof DOMParser === 'undefined') return ''
-  const document = new DOMParser().parseFromString(html, 'text/html') as ClipboardDocument
-  const images = Array.from(document.body.querySelectorAll('img'))
-    .map((image) => imageMarkdown(image as HTMLElement))
-    .filter(Boolean)
-  return [...new Set(images)].join('\n\n')
 }
 
 function richClipboardListLabel(value: string) {
@@ -773,99 +687,45 @@ function normalizeBaiduNetdiskAiText(value: string) {
 }
 
 function insertClipboardImages(source: string, html: string) {
-  const images = clipboardImagesMarkdown(html)
-  if (!images) return source
-  const imageUrls = new Set([...source.matchAll(/!\[[^\]\n]*\]\((<[^>\n]+>|[^)\n]+)\)/g)].map((match) => match[1].replace(/^<|>$/g, '').trim()))
-  const missingImages = images.split(/\n\s*\n/).filter((image) => {
-    const target = image.match(/!\[[^\]\n]*\]\((<[^>\n]+>|[^)\n]+)\)/)?.[1]?.replace(/^<|>$/g, '').trim()
-    return target && !imageUrls.has(target)
-  })
+  if (!html.trim() || typeof DOMParser === 'undefined') return source
+  const document = new DOMParser().parseFromString(html, 'text/html')
+  const images = new Map<string, string>()
+  const preferredUrls = new Map<string, string>()
+  for (const image of document.body.querySelectorAll('img')) {
+    const markdown = imageMarkdown(image)
+    if (!markdown) continue
+    const preferred = imageUrl(image)
+    images.set(preferred, images.get(preferred) ?? markdown)
+    for (const attribute of ['src', 'data-src', 'data-lazy-src']) {
+      const url = image.getAttribute(attribute)?.trim()
+      if (!url) continue
+      const previous = preferredUrls.get(url)
+      preferredUrls.set(url, previous === undefined || previous === preferred ? preferred : '')
+    }
+  }
+  if (!images.size) return source
+  const imageUrls = new Set<string>()
+  let fence = ''
+  source = source.split('\n').map((line) => {
+    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(line)
+    if (marker && !fence) { fence = marker[1]; return line }
+    if (fence) {
+      if (marker?.[1].startsWith(fence) && !marker[2].trim()) fence = ''
+      return line
+    }
+    return line.replace(/(!\[(?:\\.|[^\\\]\n])*\]\()(<[^>\n]+>|[^)\n]+)(\))/g, (match, before: string, wrapped: string, after: string) => {
+      const url = wrapped.replace(/^<|>$/g, '').trim().replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, '$1')
+      const preferred = (line.trim() === match && preferredUrls.get(url)) || url
+      imageUrls.add(preferred)
+      return preferred === url ? match : `${before}<${preferred}>${after}`
+    })
+  }).join('\n')
+  const missingImages = [...images].filter(([url]) => !imageUrls.has(url)).map(([, markdown]) => markdown)
   if (!missingImages.length) return source
   const blocks = source.split(/\n\s*\n/)
   const insertionIndex = blocks[0]?.trim() ? 1 : 0
   blocks.splice(insertionIndex, 0, missingImages.join('\n\n'))
   return blocks.join('\n\n')
-}
-
-export function formatPastedText(value: string) {
-  return normalizeTimestampedHeadings(normalizeArticleSections(stripDecorativeHeadingStars(normalizeMarkdown(stripAccidentalClipboardIndent(value)))))
-    .replace(/^([ \t]*)[•◦▪][ \t]+/gm, '$1- ')
-    .replace(/^([ \t]*)(\d+)[.)][ \t]+/gm, '$1$2. ')
-}
-
-export function normalizeMixedOrderedListSource(value: string): { source: string; converted: number } {
-  const lines = value.replace(/\r\n?/g, '\n').split('\n')
-  const result: string[] = []
-  let converted = 0
-  let index = 0
-  while (index < lines.length) {
-    const first = matchMixedOrderedListLine(lines[index] ?? '')
-    if (!first || first.kind !== 'mixed') {
-      result.push(lines[index] ?? '')
-      index += 1
-      continue
-    }
-    const group: Array<{ indent: string; number: number; content: string; kind: 'mixed' | 'ordered' }> = []
-    let cursor = index
-    while (cursor < lines.length) {
-      const match = matchMixedOrderedListLine(lines[cursor] ?? '')
-      if (match && match.indent === first.indent) {
-        group.push(match)
-        cursor += 1
-        continue
-      }
-      if (lines[cursor]?.trim() === '' && group.length) {
-        cursor += 1
-        continue
-      }
-      break
-    }
-    if (group.length < 2 || !group.some((line) => line.kind === 'mixed')) {
-      result.push(...lines.slice(index, cursor))
-    } else {
-      const start = group[0]?.number || 1
-      let itemIndex = 0
-      result.push(...lines.slice(index, cursor).map((line) => {
-        const match = matchMixedOrderedListLine(line)
-        if (!match || match.indent !== first.indent) return line
-        const normalized = `${match.indent}${start + itemIndex}. ${match.content}`
-        itemIndex += 1
-        return normalized
-      }))
-      converted += group.length
-    }
-    index = cursor
-  }
-  return { source: result.join('\n'), converted }
-}
-
-function matchMixedOrderedListLine(line: string): { indent: string; number: number; content: string; kind: 'mixed' | 'ordered' } | null {
-  const mixed = line.match(/^([ \t]*)[-+*][ \t]+(\d+)[.)][ \t]+(.+)$/)
-  if (mixed) return { indent: mixed[1], number: Number(mixed[2]), content: mixed[3], kind: 'mixed' }
-  const ordered = line.match(/^([ \t]*)(\d+)[.)][ \t]+(.+)$/)
-  if (ordered) return { indent: ordered[1], number: Number(ordered[2]), content: ordered[3], kind: 'ordered' }
-  return null
-}
-
-export function suggestPastedMarkdownName(source: string) {
-  const heading = source.match(/^\s*#{1,6}\s+(.+)$/m)?.[1]
-  const firstBlock = source.split(/\n\s*\n/).find((block) => block.trim()) ?? ''
-  const candidate = heading ?? firstBlock
-  const firstSentence = candidate.split(/[。！？!?]/)[0] || candidate
-  const name = firstSentence
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/[\*_~`>#]/g, '')
-    .replace(/[\\/:*?"<>|]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/[. ]+$/g, '')
-  return Array.from(name || '未命名粘贴').slice(0, 32).join('')
-}
-
-export function formatClipboardImage(dataUrl: string, alt = '剪贴板图片') {
-  const value = dataUrl.trim()
-  return value ? `![${alt}](${value})` : ''
 }
 
 function prepareWechatCodeCards(body: HTMLElement) {
@@ -1030,8 +890,11 @@ export function htmlToMarkdown(html: string) {
   return convertClipboardHtml(html)
 }
 
-function convertClipboardHtml(html: string, wechatArticle = false, plainText = '') {
+function convertClipboardHtml(html: string, wechatArticle = false, plainText = '', word = !wechatArticle && isWordClipboardHtml(html)) {
   if (!html.trim() || typeof DOMParser === 'undefined') return ''
+  if (word) {
+    html = html.replace(/<!--\[if\s+!supportLists\]\s*>([\s\S]*?)<!\[endif\]\s*-->/gi, '$1')
+  }
   const document = new DOMParser().parseFromString(html, 'text/html') as ClipboardDocument
   if (wechatArticle) {
     const comparable = (value: string) => value.normalize('NFKC').replace(/[\s\u200b-\u200d\uFEFF]/g, '')
@@ -1039,11 +902,20 @@ function convertClipboardHtml(html: string, wechatArticle = false, plainText = '
     if (plainPrefix && !comparable(document.body.textContent ?? '').includes(plainPrefix)) return ''
   }
   const body = removeClipboardNoise(document, wechatArticle)
+  if (word) {
+    const comparable = (value: string) => value.replace(/[\s\u200b\ufeff]/g, '')
+    const firstLine = plainText.split(/\r\n?|\n/).find((line) => line.trim())?.trim() ?? ''
+    const visible = comparable(body.textContent ?? '')
+    const label = firstLine.replace(/^(?:\d+[.)、]|[•◦▪▫●○■□·\uf000-\uf0ff])\s+/, '')
+    if (firstLine && ![firstLine, label].some((line) => visible.includes(comparable(line).slice(0, 24)))) return ''
+    prepareWordClipboard(body)
+  }
   prepareClipboardImageCaptions(body)
   if (wechatArticle) prepareWechatArticle(body)
   prepareClipboardCallouts(body)
   const source = Array.from(body.childNodes).filter((node) => node.nodeType !== Node.TEXT_NODE || Boolean(node.textContent?.trim())).map((node) => node.nodeType === Node.ELEMENT_NODE ? render(node as HTMLElement) : inline(node)).join('')
-  const normalized = restoreClipboardStepCards(normalizeMarkdown(stripAccidentalClipboardIndent(source)))
+  if (word) return stripDecorativeHeadingStars(repairSplitClipboardSteps(normalizeMarkdown(source)))
+  const normalized = restoreClipboardStepCards(repairSplitClipboardSteps(normalizeMarkdown(stripAccidentalClipboardIndent(source))))
   return wechatArticle ? restoreWechatCodeCards(normalized) : normalizeArticleSections(stripDecorativeHeadingStars(normalized))
 }
 
@@ -1053,6 +925,14 @@ export function formatBaiduNetdiskAiToMarkdown(text: string) {
 }
 
 export function formatClipboardToMarkdown(html: string, text: string, format: ClipboardFormat = 'default') {
+  return repairWechatLinks(convertClipboardMarkdown(html, repairWechatLinks(text).source, format)).source
+}
+
+function convertClipboardMarkdown(html: string, text: string, format: ClipboardFormat) {
+  if (format === 'default' && !isWordClipboardHtml(html)) {
+    const json = formatClipboardJson(text)
+    if (json) return json
+  }
   const promotedText = promoteClipboardImageLinks(text)
   if (format === 'wechat-article') {
     const article = convertClipboardHtml(html, true, text)
@@ -1062,6 +942,7 @@ export function formatClipboardToMarkdown(html: string, text: string, format: Cl
     const baiduMarkdown = formatBaiduNetdiskAiToMarkdown(promotedText)
     if (baiduMarkdown) return insertClipboardImages(baiduMarkdown, html)
   }
+  if (isWordClipboardHtml(html)) return convertClipboardHtml(html, false, text, true) || formatPastedText(promotedText)
   const clipboardMarkdown = clipboardHtmlMatchesPlainText(html, promotedText) ? htmlToMarkdown(html) : ''
   if (/^!\[.*\]\(.*\)\\\n\*.+\*$/m.test(clipboardMarkdown)) return insertClipboardImages(clipboardMarkdown, html)
   if (/^> \[!(?:STEPS|NOTE|TIP|IMPORTANT|WARNING|CAUTION|INFO|SUCCESS|FAILURE|DANGER|BUG|EXAMPLE|QUOTE)\](?:[ \t].*)?$/m.test(clipboardMarkdown)) return insertClipboardImages(clipboardMarkdown, html)

@@ -1,8 +1,126 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest'
 import courseSource from '../docs/fixtures/直播电商选品-原文.md?raw'
-import { formatClipboardToMarkdown } from './pasteMarkdown'
+import { formatClipboardToMarkdown, repairWechatLinks } from './pasteMarkdown'
+
+it('repairs existing articles once without reformatting the rest of the document', () => {
+  const link = '[文章](https://mp.weixin.qq.com/s?__\n\nbiz=abc)'
+  const source = ['• 原文  ', link, link, '~~~', link, '~~~', '末尾'].join('\n')
+  const result = repairWechatLinks(source)
+  expect(result.count).toBe(2)
+  expect(result.source).toBe(source.replace('__\n\n', '__').replace('__\n\n', '__'))
+  expect(result.mapPosition(source.indexOf('末尾'))).toBe(result.source.indexOf('末尾'))
+  expect(repairWechatLinks(result.source).count).toBe(0)
+})
 import { parseMarkdown, renderMarkdownFragment } from './parser'
+
+it.each(['default', 'wechat-article'] as const)('joins broken article URLs on %s paste', format => {
+  const article = '**3. [标题](https://mp.weixin.qq.com/s?__biz=abc==&mid=123#wechat_redirect)** 2026-10-15'
+  const source = [article, article.replace('3.', '4.'), article.replace('3.', '5.')].join('\n\n')
+  const gaps = ['\r\n\r\n  ', '\n', '']
+  const broken = source.replace(/__biz/g, () => '__' + gaps.shift() + 'biz')
+  expect(formatClipboardToMarkdown('', broken, format)).toBe(source)
+})
+
+it('leaves code examples and unrelated domains alone on paste', () => {
+  const link = '[标题](https://mp.weixin.qq.com/s?__\nbiz=abc)'
+  const source = ['~~~', link, '~~~', '', link.replace('mp.weixin.qq.com', 'example.com')].join('\n')
+  const pasted = formatClipboardToMarkdown('', source)
+  expect(pasted).toContain(link)
+  expect(pasted).toMatch(/example\.com\/s\?__\n+biz=abc/)
+})
+
+it('imports complete JSON objects and arrays as code without rewriting values', () => {
+  expect(formatClipboardToMarkdown('', '{"id":9007199254740993,"note":"```"}')).toBe('~~~json\n{\n  "id": 9007199254740993,\n  "note": "```"\n}\n~~~')
+  expect(formatClipboardToMarkdown('', '[true,{"name":"示例"}]')).toBe('```json\n[\n  true,\n  {\n    "name": "示例"\n  }\n]\n```')
+  expect(formatClipboardToMarkdown('', '{"id":1,}')).toBe('{"id":1,}')
+})
+
+describe('Word clipboard paste', () => {
+  it('keeps Word headings, inline formatting, nested numbering and table paragraphs', () => {
+    const html = `<div class="WordSection1">
+      <p class="MsoHeading2">研发 &amp; 交付计划</p>
+      <p class="MsoNormal">保留 <b>加粗</b>、<i>斜体</i>和<a href="https://example.com/guide">文档链接</a></p>
+      <p class="MsoListParagraph" style="mso-list:l0 level1 lfo1"><!--[if !supportLists]><span style="mso-list:Ignore">5.<span>&nbsp;</span></span><![endif]-->准备资料</p>
+      <p class="MsoListParagraph" style="mso-list:l0 level2 lfo1"><span style="mso-list:Ignore">&nbsp;</span>确认范围</p>
+      <p class="MsoListParagraph" style="mso-list:l0 level1 lfo1"><span style="mso-list:Ignore">6.&nbsp;</span>正式发布</p>
+      <table><tr><td>状态</td><td>说明</td></tr><tr><td>待办</td><td><p>第一行</p><p>第二行</p></td></tr></table>
+    </div>`
+    const text = '研发 & 交付计划\n保留 加粗、斜体和文档链接\n5. 准备资料\n• 确认范围\n6. 正式发布'
+    const source = formatClipboardToMarkdown(html, text)
+    expect(source).toBe([
+      '## 研发 & 交付计划',
+      '',
+      '保留 **加粗**、*斜体*和[文档链接](https://example.com/guide)',
+      '',
+      '5. 准备资料',
+      '   - 确认范围',
+      '6. 正式发布',
+      '',
+      '| 状态 | 说明 |',
+      '| --- | --- |',
+      '| 待办 | 第一行<br>第二行 |',
+    ].join('\n'))
+    const rendered = parseMarkdown('word-paste.md', source).regions.map(region => region.html).join('')
+    const document = new DOMParser().parseFromString(rendered, 'text/html')
+    const list = document.querySelector('ol[start="5"]')
+    expect(list?.querySelector('li > ul > li')?.textContent).toBe('确认范围')
+    expect(list?.lastElementChild?.textContent).toBe('正式发布')
+    expect(document.querySelector('tbody td:nth-child(2)')?.innerHTML).toMatch(/第一行<br\s*\/?>第二行/)
+  })
+
+  it('uses plain text when the Word HTML and text describe different selections', () => {
+    expect(formatClipboardToMarkdown('<p class="MsoNormal"><b>Unrelated text</b></p>', 'New clipboard text')).toBe('New clipboard text')
+  })
+
+  it('rejoins step descriptions split by stray bold delimiters in the clipboard', () => {
+    const text = '建议的现场演示顺序\n\n• 第一步 展示入口： **\n\n**从统一首页进入环保问答。\n\n• 第二步 展示知识问答： **\n\n**选用已有入库依据的问题。'
+    const html = text.split('\n\n').map((line) => `<p class="MsoNormal">${line}</p>`).join('')
+    for (const input of [html, '']) {
+      const source = formatClipboardToMarkdown(input, text)
+      const rendered = renderMarkdownFragment(source)
+      const document = new DOMParser().parseFromString(rendered, 'text/html')
+      expect(Array.from(document.querySelectorAll('li'), (item) => item.textContent)).toEqual([
+        '第一步 展示入口： 从统一首页进入环保问答。',
+        '第二步 展示知识问答： 选用已有入库依据的问题。',
+      ])
+      expect(document.querySelector('li strong')?.textContent).toBe('第一步 展示入口：')
+    }
+  })
+
+  it('keeps bold Word text on both sides of a line break inside its list item', () => {
+    const html = '<ul><li><p class="MsoNormal"><b>第一步 展示入口：<br>从统一首页进入环保问答。</b></p></li></ul>'
+    const document = new DOMParser().parseFromString(renderMarkdownFragment(formatClipboardToMarkdown(html, '')), 'text/html')
+    expect(Array.from(document.querySelectorAll('li strong'), (element) => element.textContent)).toEqual([
+      '第一步 展示入口：', '从统一首页进入环保问答。',
+    ])
+  })
+
+  it('leaves the same characters inside a fenced code block intact', () => {
+    const text = '```text\n- 第一步 展示入口： **\n\n**示例代码\n```'
+    expect(formatClipboardToMarkdown('', text)).toBe(text)
+  })
+
+  it('removes four stray stars after bold lines and Word headings', () => {
+    const title = '系统基本情况及专家问答'
+    for (const [html, text, selector] of [
+      [`<p class="MsoNormal"><b>${title}</b><span>****</span></p>`, `${title}****`, 'strong'],
+      [`<p class="MsoHeading2">${title}****</p>`, `${title}****`, 'h2'],
+      ['', `**${title}** ****`, 'strong'],
+      ['', `## ${title}****`, 'h2'],
+    ]) {
+      const source = formatClipboardToMarkdown(html, text)
+      const rendered = renderMarkdownFragment(source)
+      expect(rendered).not.toContain('****')
+      expect(new DOMParser().parseFromString(rendered, 'text/html').querySelector(selector)?.textContent).toBe(title)
+    }
+  })
+
+  it('preserves literal stars in prose, escaped headings and fenced code', () => {
+    const text = '保留脱敏字符****\n\n## 示例 \\*\\*\\*\\*\n\n~~~text\n**系统基本情况******\n~~~'
+    expect(formatClipboardToMarkdown('', text)).toBe(text)
+  })
+})
 
 describe('WeChat article paste', () => {
   it('keeps centered or semantic image captions attached through paste and rendering', () => {
@@ -203,6 +321,34 @@ describe('WeChat article paste', () => {
 })
 
 describe('rich clipboard list hierarchy', () => {
+  it('uses the original image URL from HTML even when the copied Markdown has a preview', () => {
+    const preview = 'https://img-view-c-sz.drive.quark.cn/assets/preview?x=1&y=2'
+    const original = 'https://img-view-c-sz.drive.quark.cn/assets/original.png'
+    const html = `<p>内容摘要</p><img alt="封面" src="${preview}" data-src="${preview}" data-original-src="${original}">`
+    const plain = `# 内容摘要\n\n[image](${preview.replace('&', '\\&')})\n\n- 章节\n  - 内容`
+    const source = formatClipboardToMarkdown(html, plain)
+    expect(source).not.toContain('/preview?')
+    expect(source.split(original)).toHaveLength(2)
+    const document = parseMarkdown('course.md', source)
+    expect(document.regions.find((region) => region.type === 'image')?.metadata?.url).toBe(original)
+    expect(formatClipboardToMarkdown(html, '')).toContain(`![封面](${original})`)
+    expect(formatClipboardToMarkdown('', plain)).toContain('/preview?')
+  })
+
+  it('renders a nested bold chapter title and keeps its timestamp clickable', () => {
+    const title = '实时数字人与NUI（自然用户界面）'
+    const url = 'https://b.quark.cn/video#?seek_t=1218'
+    const html = `<ul><li>AI Agent 与数字人<ul><li><strong><span style="font-weight: 700">${title}</span><a href="${url}">20:18</a></strong></li></ul></li></ul>`
+    const pasted = formatClipboardToMarkdown(html, '')
+    expect(pasted).toContain(`**${title}[20:18](${url})**`)
+    const saved = `- AI Agent 与数字人\n  - ****${title}**[20:18](${url})**`
+    for (const source of [pasted, saved]) {
+      const expected = `<strong>${title}<a href="${url}"`
+      expect(parseMarkdown('course.md', source).regions[0].html).toContain(expected)
+      expect(renderMarkdownFragment(source)).toContain(expected)
+    }
+  })
+
   it('renders standalone pasted image links in saved documents and previews', () => {
     const source = '[image](https://img-view-c-sz.drive.quark.cn/assets/preview?token=abc\\&sp=100)'
     const document = parseMarkdown('course.md', source)

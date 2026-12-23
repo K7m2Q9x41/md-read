@@ -19,6 +19,7 @@ export type KnowledgeMessage = {
   createdAt: number
   citations: KnowledgeCitation[]
   keywordFallback?: boolean
+  toolsUsed?: string[]
 }
 
 export type KnowledgeConversation = {
@@ -52,39 +53,85 @@ export function messagesForKnowledgeQuestion(messages: KnowledgeMessage[], quest
   return [...messages, createKnowledgeMessage('user', question)]
 }
 
-export function validatedKnowledgeAnswer(content: string, citations: KnowledgeCitation[]) {
-  const valid = new Set(citations.map((citation) => citation.index))
-  const structured = content.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
-  try {
-    const payload = JSON.parse(structured) as { claims?: unknown; insufficient?: unknown }
-    if (Array.isArray(payload.claims)) {
-      const used = new Set<number>()
-      const claims = payload.claims.flatMap((value) => {
-        if (!value || typeof value !== 'object') return []
-        const item = value as { text?: unknown; citations?: unknown }
-        if (typeof item.text !== 'string' || !Array.isArray(item.citations)) return []
-        const indexes = [...new Set(item.citations.filter((index): index is number =>
-          Number.isInteger(index) && valid.has(index as number)))]
-        const text = item.text.replace(/\[(\d+)\]/g, '').replace(/\s+/g, ' ').trim()
-        if (!text || !indexes.length) return []
-        indexes.forEach((index) => used.add(index))
-        return [`• ${text} ${indexes.map((index) => `[${index}]`).join('')}`]
-      })
-      if (claims.length) return { content: claims.join('\n'), citations: citations.filter((citation) => used.has(citation.index)) }
-      if (payload.insufficient === true) return { content: '现有资料不足以回答这个问题。', citations: [] }
-    }
-  } catch { /* Older and less capable models may still return cited plain text. */ }
+export function isKnowledgeCapabilityQuestion(question: string) {
+  const normalized = question.trim().replace(/^(?:请问[，,]?\s*)/, '').replace(/[？?。！!]+$/, '').trim()
+  return /^(?:你|墨阅|知识库助手)(?:都|还)?(?:可以|能)(?:(?:做|干)(?:什么|些什么)|(?:帮(?:助)?我)?(?:解决|回答)(?:什么|哪些)(?:问题|类型的问题)|(?:帮|帮助)我(?:做)?(?:什么|些什么))$/.test(normalized)
+    || /^(?:你|墨阅|知识库助手)(?:都|还)?有(?:什么|哪些)功能$/.test(normalized)
+}
 
-  const used = new Set<number>()
-  const safeContent = content.replace(/\[(\d+)\]/g, (marker, value: string) => {
-    const index = Number(value)
-    if (!valid.has(index)) return ''
-    used.add(index)
-    return marker
+export function knowledgeArticleReview(question: string, sources: ReaderDocument[]) {
+  const title = question.match(/《([^》]+)》/)?.[1].trim()
+  if (!title && !/(?:这|那)(?:一)?(?:篇|份(?:文档|资料)|个(?:文档|资料))/.test(question)) return null
+  if (!/(?:评价|点评|怎么看|怎么样|好不好|写得如何)/.test(question)) return null
+  const matching = title ? sources.filter(source => source.title.replace(/\.(?:md|markdown|qmd)$/i, '') === title) : sources
+  return { source: matching.length === 1 ? matching[0] : undefined }
+}
+
+export function knowledgeDocumentOverview(question: string, sources: ReaderDocument[]) {
+  const match = /^(?:请\s*)?(?:[「《]([^」》]+)[」》]\s*(?:讲了什么|主要讲什么|的(?:核心观点|主要内容)是什么)|(?:总结|概括|介绍)\s*[「《]([^」》]+)[」》](?:的(?:核心观点|主要内容))?)[？?。!！]*$/u.exec(question.trim())
+  if (!match) return []
+  const name = (match[1] ?? match[2]).trim().replace(/\\/g, '/').toLowerCase()
+  return sources.filter(source => {
+    const path = source.path.replace(/\\/g, '/')
+    return [source.title, path, path.split('/').at(-1) ?? ''].some(value => {
+      const normalized = value.toLowerCase()
+      return normalized === name || normalized.replace(/\.(?:md|markdown|qmd)$/i, '') === name
+    })
   })
-  if (!used.size) return { content: '现有资料不足以生成可核对的回答。', citations: [] }
-  const groundedLines = safeContent.split('\n').filter((line) => !line.trim() || /\[\d+\]/.test(line))
-  return { content: groundedLines.join('\n').trim(), citations: citations.filter((citation) => used.has(citation.index)) }
+}
+
+export function validatedKnowledgeAnswer(content: string, citations: KnowledgeCitation[]) {
+  const invalidFormat = { content: 'AI 返回的内容不符合总结格式。', citations: [] }
+  const structured = content.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/i)?.[1] ?? content.trim()
+  let payload: { claims?: unknown; insufficient?: unknown } | null
+  try {
+    payload = JSON.parse(structured) as typeof payload
+  } catch { return invalidFormat }
+  if (!Array.isArray(payload?.claims) || typeof payload.insufficient !== 'boolean') return invalidFormat
+  if (!payload.claims.length && payload.insufficient) return { content: '现有资料不足以回答这个问题。', citations: [] }
+
+  const normalize = (text: string) => text.replace(/\s+/g, ' ').trim()
+  const excerpts = new Map(citations.map(citation => {
+    const excerpt = normalize(citation.excerpt)
+    const sentences = excerpt.split(/(?<=[。！？!?])\s*|(?<=\.)\s+/u)
+    return [citation.index, new Set([excerpt, ...sentences.map(normalize)])] as const
+  }))
+  const used = new Set<number>()
+  const claims = payload.claims.flatMap((value: unknown) => {
+    if (!value || typeof value !== 'object') return []
+    const claim = value as { text?: unknown; sources?: unknown; citations?: unknown }
+    if (typeof claim.text !== 'string') return []
+    const text = normalize(claim.text)
+    if (!text) return []
+    const references = Array.isArray(claim.sources)
+      ? claim.sources.filter((index: unknown): index is number => typeof index === 'number' && excerpts.has(index))
+      : Array.isArray(claim.citations) ? claim.citations.flatMap((citation: unknown) => {
+        if (typeof citation === 'number') return excerpts.get(citation)?.has(text) ? [citation] : []
+        if (!citation || typeof citation !== 'object') return []
+        const { index, quote } = citation as { index?: unknown; quote?: unknown }
+        if (typeof index !== 'number' || typeof quote !== 'string') return []
+        const evidence = normalize(quote)
+        return evidence && excerpts.get(index)?.has(evidence) ? [index] : []
+      }) : []
+    const indexes = [...new Set(references)]
+    if (!indexes.length) return []
+    indexes.forEach(index => used.add(index))
+    return [`• ${text} ${indexes.map(index => `[${index}]`).join('')}`]
+  })
+  if (!claims.length) return { content: 'AI 返回的要点没有可核对的原文引用。', citations: [] }
+  if (payload.insufficient || claims.length < payload.claims.length) claims.push('现有资料无法确认其余部分。')
+  return { content: claims.join('\n'), citations: citations.filter(citation => used.has(citation.index)) }
+}
+
+export function knowledgeAnswerLines(message: KnowledgeMessage) {
+  return message.content.split('\n').map(line => {
+    const suffix = / (\[\d+\](?:\[\d+\])*)$/.exec(line)
+    if (!line.startsWith('• ') || !suffix) return { text: line, citations: [] }
+    const citations = Array.from(suffix[1].matchAll(/\[(\d+)\]/g), match =>
+      message.citations.find(citation => citation.index === Number(match[1])))
+    if (!citations.every(citation => citation !== undefined)) return { text: line, citations: [] }
+    return { text: line.slice(0, suffix.index), citations }
+  })
 }
 
 export function titleForKnowledgeQuestion(question: string) {
@@ -152,33 +199,51 @@ function normalizedCitationText(value: string) {
 export function citationRegionId(citation: KnowledgeCitation, documents: ReaderDocument[]) {
   const document = documents.find((item) => item.id === citation.documentId)
   if (!document) return null
-  if (document.regions.some((region) => region.id === citation.regionId)) return citation.regionId
+  if (citation.sourceHash === document.sourceHash && document.regions.some(region => region.id === citation.regionId)) return citation.regionId
   const excerpt = normalizedCitationText(citation.excerpt)
   if (!excerpt) return null
-  return document.regions.find((region) => {
+  const matches = document.regions.filter((region) => {
     const rows = region.metadata?.tableRows
     return normalizedCitationText(region.textContent).includes(excerpt)
       || (Array.isArray(rows) && normalizedCitationText(rows.join(' ')).includes(excerpt))
-  })?.id ?? null
+  })
+  return matches.find(region => region.id === citation.regionId)?.id
+    ?? (matches.length === 1 ? matches[0].id : null)
+}
+
+export function citationChapter(citation: KnowledgeCitation, document?: ReaderDocument) {
+  if (!document) return ''
+  const id = citationRegionId(citation, [document])
+  const target = document.regions.find(region => region.id === id)
+  if (!target) return ''
+  const headings = new Set(document.headings.map(heading => heading.regionId))
+  for (let i = target.index; i >= 0; i--) {
+    const region = document.regions[i]
+    if (headings.has(region.id)) return region.textContent
+  }
+  return ''
 }
 
 export function migrateKnowledgeDocument(conversation: KnowledgeConversation, previous: ReaderDocument, next: ReaderDocument) {
   if (previous.id === next.id) return conversation
-  const regionIds = new Map(previous.regions.map((region, index) => [region.id, next.regions[index]?.id]))
   const sourceIds = [...new Set(conversation.sourceIds.map((id) => id === previous.id ? next.id : id))]
   const messages = conversation.messages.map((message) => ({
     ...message,
-    citations: message.citations.map((citation) => citation.documentId !== previous.id ? citation : {
-      ...citation,
-      documentId: next.id,
-      documentTitle: next.title,
-      documentPath: next.path,
-      regionId: regionIds.get(citation.regionId) ?? citation.regionId,
-    }),
+    citations: message.citations.map(citation => migrateKnowledgeCitation(citation, previous, next)),
   }))
   const changed = sourceIds.some((id, index) => id !== conversation.sourceIds[index])
     || messages.some((message, index) => message.citations.some((citation, citationIndex) => citation !== conversation.messages[index]?.citations[citationIndex]))
   return changed ? { ...conversation, sourceIds, messages, updatedAt: Date.now() } : conversation
+}
+
+export function migrateKnowledgeCitation(citation: KnowledgeCitation, previous: ReaderDocument, next: ReaderDocument): KnowledgeCitation {
+  if (citation.documentId !== previous.id || previous.id === next.id) return citation
+  const migrated = { ...citation, documentId: next.id, documentTitle: next.title, documentPath: next.path }
+  if (previous.sourceHash !== next.sourceHash) {
+    return { ...migrated, regionId: citationRegionId(migrated, [next]) ?? citation.regionId }
+  }
+  const index = previous.regions.findIndex(region => region.id === citation.regionId)
+  return { ...migrated, regionId: next.regions[index]?.id ?? citation.regionId }
 }
 
 export function localDayKey(date = new Date()) {
@@ -203,4 +268,23 @@ export function citationState(citation: KnowledgeCitation, documents: ReaderDocu
   if (!document) return 'removed'
   if (!citationRegionId(citation, documents)) return 'position-missing'
   return document.sourceHash === citation.sourceHash ? 'current' : 'updated'
+}
+
+export function knowledgeCitationContext(citation: KnowledgeCitation, document: ReaderDocument | undefined) {
+  const empty = { before: '', after: '' }
+  if (!document || document.sourceHash !== citation.sourceHash) return empty
+  const regionId = citationRegionId(citation, [document])
+  const index = document.regions.findIndex(region => region.id === regionId)
+  if (index < 0) return empty
+  const text = document.regions[index].textContent.replace(/\s+/g, ' ').trim()
+  const excerpt = citation.excerpt.trim().replace(/^…|…$/g, '').replace(/\s+/g, ' ').trim()
+  const offset = excerpt ? text.indexOf(excerpt) : -1
+  const before = offset < 0 ? '' : text.slice(0, offset).trim()
+  const after = offset < 0 ? '' : text.slice(offset + excerpt.length).trim()
+  const previous = [document.regions[index - 1]?.textContent.trim(), before].filter(Boolean).join('\n\n')
+  const next = [after, document.regions[index + 1]?.textContent.trim()].filter(Boolean).join('\n\n')
+  return {
+    before: previous.length > 480 ? `…${previous.slice(-480)}` : previous,
+    after: next.length > 480 ? `${next.slice(0, 480)}…` : next,
+  }
 }

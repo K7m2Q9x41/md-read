@@ -19,6 +19,13 @@ function cells(line: string) {
   return result
 }
 
+export function tableFromPipeHeader(line: string): EditableTable | null {
+  if (!/^ {0,3}\|.*\|[ \t]*$/.test(line)) return null
+  const headers = cells(line)
+  if (headers.length < 2 || headers.some(header => !header || /^:?-+:?$/.test(header))) return null
+  return { rows: [headers, headers.map(() => '')], alignments: headers.map(() => 'left') }
+}
+
 export function parseEditableTable(source: string): EditableTable | null {
   const lines = source.trim().split(/\r?\n/)
   if (lines.length < 2) return null
@@ -69,6 +76,17 @@ export function deleteTableColumn(table: EditableTable, index: number) {
   table.alignments.splice(index, 1)
   for (const row of table.rows) row.splice(index, 1)
   return true
+}
+
+export function countRemovedTableCells(table: EditableTable, rows: number, columns: number) {
+  return table.rows.reduce((total, row, index) => total + row
+    .slice(index >= rows ? 0 : columns).filter(value => value.trim()).length, 0)
+}
+
+export function resizeEditableTable(table: EditableTable, rows: number, columns: number) {
+  table.alignments = Array.from({ length: columns }, (_, col) => table.alignments[col] ?? 'left')
+  table.rows = Array.from({ length: rows }, (_, row) =>
+    table.alignments.map((_, col) => table.rows[row]?.[col] ?? ''))
 }
 
 export function parseTableClipboard(text: string) {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import ContentSkeleton from './ContentSkeleton.vue'
 
@@ -21,6 +21,7 @@ const props = withDefaults(defineProps<{
   node: FileSystemTreeNode
   depth?: number
   selectedPath?: string
+  dropPath?: string
 }>(), {
   depth: 0,
   selectedPath: '',
@@ -35,6 +36,8 @@ const selectedRow = ref<HTMLButtonElement | null>(null)
 function pathKey(path: string) {
   return path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 }
+
+const selected = computed(() => pathKey(props.node.path) === pathKey(props.selectedPath))
 
 function selectNode() {
   if (props.node.isDirectory) emit('toggle', props.node)
@@ -67,7 +70,7 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 function revealSelectedRow() {
-  if (pathKey(props.node.path) !== pathKey(props.selectedPath)) return
+  if (!selected.value) return
   void nextTick(() => selectedRow.value?.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' }))
 }
 
@@ -82,24 +85,26 @@ watch(() => props.node.expanded, revealSelectedRow)
       type="button"
       class="filesystem-tree-row"
       ref="selectedRow"
-      :class="{ directory: node.isDirectory, expanded: node.expanded, selected: pathKey(node.path) === pathKey(selectedPath) }"
+      :class="{ directory: node.isDirectory, expanded: node.expanded, selected, 'drop-target': node.path === dropPath }"
+      :data-filesystem-path="node.path"
       :style="{ paddingLeft: `${4 + depth * 14}px` }"
       :title="node.path"
-      :aria-current="!node.isDirectory && pathKey(node.path) === pathKey(selectedPath) ? 'page' : undefined"
+      :aria-current="!node.isDirectory && selected ? 'page' : undefined"
       :aria-expanded="node.isDirectory ? node.expanded || node.loading : undefined"
       :aria-label="node.isDirectory ? `${node.loading ? '正在读取' : node.expanded ? '收起' : '展开'} ${node.name}` : `打开 ${node.name}`"
       @click="selectNode"
       @contextmenu="openContextMenu"
       @keydown="onKeydown"
     >
+      <span v-if="selected" class="row-selection" aria-hidden="true" />
       <span class="filesystem-tree-chevron"><AppIcon v-if="node.isDirectory" :name="node.expanded || node.loading ? 'chevron-down' : 'chevron-right'" :size="11" /></span>
-      <AppIcon :name="node.isDirectory ? 'folder' : 'file'" :size="13" />
+      <AppIcon :name="node.isDirectory ? (node.expanded ? 'folder-open' : 'folder') : 'file'" :size="13" />
       <span class="filesystem-tree-name">{{ node.name }}</span>
     </button>
     <div v-if="node.expanded && node.error" class="filesystem-tree-error" :style="{ paddingLeft: `${34 + depth * 14}px` }">{{ node.error }}</div>
     <ContentSkeleton v-if="node.loading" :label="`正在读取 ${node.name}`" layout="compact" :rows="3" :style="{ paddingLeft: `${34 + depth * 14}px` }" />
     <div v-else-if="node.expanded && node.children?.length" class="filesystem-tree-children">
-      <FileSystemTree v-for="child in node.children" :key="child.path" :node="child" :depth="depth + 1" :selected-path="selectedPath" @toggle="emit('toggle', $event)" @open="emit('open', $event)" @contextmenu="(event, item) => emit('contextmenu', event, item)" />
+      <FileSystemTree v-for="child in node.children" :key="child.path" :node="child" :depth="depth + 1" :selected-path="selectedPath" :drop-path="dropPath" @toggle="emit('toggle', $event)" @open="emit('open', $event)" @contextmenu="(event, item) => emit('contextmenu', event, item)" />
     </div>
     <div v-else-if="node.isDirectory && node.expanded && !node.error" class="filesystem-tree-empty" :style="{ paddingLeft: `${34 + depth * 14}px` }">空目录</div>
   </div>

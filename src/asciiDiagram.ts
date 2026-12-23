@@ -1,4 +1,7 @@
-import { formatPastedText } from './pasteMarkdown'
+import { formatPastedText, normalizeMixedOrderedListSource } from './pasteText'
+import { normalizeLatexDelimiters } from './markdown/fragment'
+import { markdownTableLineIndexes } from './markdown/processor'
+import type { ReaderRegion } from './types'
 
 type DiagramBox = {
   top: number
@@ -19,10 +22,18 @@ export type AsciiTreeNode = {
   href?: string
   linkText?: string
   detail?: string
+  regionId?: string
+  introImage?: Pick<ReaderRegion, 'id' | 'html'>
+  blockPreview?: ReaderRegion
   children: AsciiTreeNode[]
 }
 
 type MarkdownHeading = { depth: number; label: string; href?: string; linkText?: string; line: number }
+
+export function mindmapTrailingTimestamp(label: string) {
+  const match = /(?:\s(\d{1,2}:\d{2}(?::\d{2})?)|\[(\d{1,2}:\d{2}(?::\d{2})?)\])$/.exec(label)
+  return match?.index ? match : null
+}
 
 function decodeMindmapEntities(value: string) {
   return value
@@ -86,11 +97,23 @@ function mindmapSummary(lines: string[]) {
   } : null
 }
 
-/** Build a compact outline tree from Markdown headings and standalone bold section labels. */
-export function markdownToTree(source: string, title: string): AsciiTreeNode | null {
-  const lines = formatPastedText(source).split(/\r?\n/)
+export function scanMindmapHeadings(source: string, title: string): MarkdownHeading[] {
+  const lines = source.split(/\r?\n/)
+  const tableLines = markdownTableLineIndexes(source)
+  const normalizedTitle = mindmapHeading(title)
   const headings: MarkdownHeading[] = []
+  let openFence = ''
   for (const [lineIndex, line] of lines.entries()) {
+    const fence = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+    if (openFence) {
+      if (fence && fence[1][0] === openFence[0] && fence[1].length >= openFence.length && !fence[2].trim()) openFence = ''
+      continue
+    }
+    if (fence && (fence[1][0] === '~' || !fence[2].includes('`'))) {
+      openFence = fence[1]
+      continue
+    }
+    if (tableLines.has(lineIndex)) continue
     const heading = line.match(/^\s*(#{1,6})\s+(.+?)\s*$/)
     const isNestedListItem = /^\s+[-+*]\s+/.test(line)
     if (isNestedListItem) continue
@@ -111,18 +134,43 @@ export function markdownToTree(source: string, title: string): AsciiTreeNode | n
     const label = match ? mindmapHeading(match.label) : ''
     const href = match ? mindmapHref(line) ?? mindmapHref(match.label) : undefined
     const linkText = linkedTime?.text ?? (href ? label.match(/\[\d{1,2}:\d{2}\]/)?.[0] : undefined)
-    if (match && label && label !== title.trim()) headings.push({ depth: match.depth, label, href, linkText, line: lineIndex })
+    if (match && label && (label !== normalizedTitle || match.depth > 1)) headings.push({ depth: match.depth, label, href, linkText, line: lineIndex })
   }
+  return headings
+}
+
+/** Build a compact outline tree from Markdown headings and standalone bold section labels. */
+export function markdownToTree(source: string, title: string, regions: readonly ReaderRegion[] = []): AsciiTreeNode | null {
+  const formatted = formatPastedText(source)
+  const lines = formatted.split(/\r?\n/)
+  const headings = scanMindmapHeadings(formatted, title)
   if (!headings.length) return null
 
   const root: AsciiTreeNode = { label: title || '未命名文档', children: [] }
+  const titleRegion = regions.find(region => region.type === 'heading')
+  const normalizedTitle = mindmapHeading(title)
+  const documentTitleRegion = titleRegion && !headings.some(item => item.label === normalizedTitle) && mindmapHeading(titleRegion.textContent) === normalizedTitle ? titleRegion : undefined
+  const rootRegion = documentTitleRegion ?? regions[0]
+  if (rootRegion) root.regionId = rootRegion.id
+  const regionSource = normalizeMixedOrderedListSource(normalizeLatexDelimiters(source)).source
+  const sourceLabels = regions.flatMap(region => {
+    if (region === documentTitleRegion) return []
+    const raw = regionSource.slice(region.sourceStart, region.sourceEnd)
+    if (region.type === 'heading') return [{ region, labels: [mindmapHeading(raw), mindmapHeading(region.textContent)] }]
+    if (region.type !== 'paragraph' && region.type !== 'list' && region.type !== 'video') return []
+    if (!/\*\*|__|\d:\d/.test(raw)) return []
+    return formatPastedText(raw).split('\n').map(line => line.trim().replace(/^[-+*]\s+/, ''))
+      .filter(line => /^(?:\*\*|__)/.test(line) || mindmapLink(line))
+      .map(line => ({ region, labels: [mindmapHeading(line)] }))
+  })
+  let sourceIndex = 0
+  const sections: { node: AsciiTreeNode; region?: ReaderRegion }[] = []
   const stack: Array<{ depth: number; node: AsciiTreeNode }> = [{ depth: 0, node: root }]
   const titleLine = lines.findIndex((line) => {
     const match = line.match(/^\s*#{1,6}\s+(.+?)\s*$/)
-    return match?.[1].trim() === title.trim()
+    return match ? mindmapHeading(match[1]) === normalizedTitle : false
   })
   const intro = mindmapSummary(lines.slice(titleLine >= 0 ? titleLine + 1 : 0, headings[0].line))
-  if (intro) root.children.push({ label: `导读：${intro.preview}`, detail: intro.full, children: [] })
   for (const [index, heading] of headings.entries()) {
     while (stack.length > 1 && heading.depth <= stack[stack.length - 1].depth) stack.pop()
     const node: AsciiTreeNode = {
@@ -131,11 +179,45 @@ export function markdownToTree(source: string, title: string): AsciiTreeNode | n
       ...(heading.linkText ? { linkText: heading.linkText } : {}),
       children: [],
     }
+    let region: ReaderRegion | undefined
+    for (let candidate = sourceIndex; candidate < sourceLabels.length; candidate += 1) {
+      if (!sourceLabels[candidate].labels.includes(heading.label)) continue
+      region = sourceLabels[candidate].region
+      sourceIndex = candidate + 1
+      break
+    }
     const bodyEnd = headings[index + 1]?.line ?? lines.length
     const summary = mindmapSummary(lines.slice(heading.line + 1, bodyEnd))
     if (summary) node.children.push({ label: `内容：${summary.preview}`, detail: summary.full, children: [] })
     stack[stack.length - 1].node.children.push(node)
     stack.push({ depth: heading.depth, node })
+    sections.push({ node, region })
+  }
+  let previousRegion = rootRegion
+  for (const [index, { node, region }] of sections.entries()) {
+    const next = sections[index + 1]
+    const body = region && (!next || next.region) ? regions.slice(region.index + 1, next?.region?.index) : []
+    const anchor = region ?? previousRegion
+    if (anchor) node.regionId = anchor.id
+    const summary = node.children.find(child => child.detail !== undefined)
+    const summaryRegion = body[0] ?? anchor
+    if (summary && summaryRegion) summary.regionId = summaryRegion.id
+    const preview = body.find(block =>
+      (block.type === 'code' && !block.asciiTree) || block.type === 'image' || ((block.type === 'math' || block.type === 'table') && block.html.length <= 24_000))
+    if (preview) node.blockPreview = preview
+    previousRegion = anchor
+  }
+  const firstSection = sections[0]?.region
+  const introImage = firstSection && regions.find(region => region.type === 'image' && region.sourceEnd <= firstSection.sourceStart)
+  if (intro || introImage) {
+    const introRegion = intro ? regions[(documentTitleRegion?.index ?? -1) + 1] ?? rootRegion : introImage
+    root.children.unshift({
+      label: `导读：${intro?.preview ?? introImage?.textContent ?? '图片'}`,
+      detail: intro?.full ?? (introImage && regionSource.slice(introImage.sourceStart, introImage.sourceEnd)),
+      ...(introRegion ? { regionId: introRegion.id } : {}),
+      ...(introImage ? { introImage: { id: introImage.id, html: introImage.html } } : {}),
+      children: [],
+    })
   }
   return root
 }
@@ -236,16 +318,18 @@ export function isAsciiTreeBody(source: string) {
 }
 
 /** Parse Unicode directory trees into nested data instead of forcing them through Mermaid. */
-export function asciiTreeToTree(source: string): AsciiTreeNode | null {
+export function asciiTreeToTree(source: string, sourceLines?: Map<AsciiTreeNode, number>): AsciiTreeNode | null {
   const lines = treeLines(source)
   const first = lines.findIndex((line) => !treeGuidePattern.test(line))
   if (first < 0) return null
   const rootless = treeBranchPattern.test(lines[first])
 
   const root: AsciiTreeNode = { label: rootless ? '目录树' : lines[first].trim(), children: [] }
+  if (!rootless) sourceLines?.set(root, first)
   const stack: AsciiTreeNode[] = [root]
   let branchCount = 0
-  for (const line of lines.slice(first + (rootless ? 0 : 1))) {
+  for (let index = first + (rootless ? 0 : 1); index < lines.length; index++) {
+    const line = lines[index]
     if (treeGuidePattern.test(line)) continue
     const match = line.match(treeBranchPattern)
     if (!match) return null
@@ -253,6 +337,7 @@ export function asciiTreeToTree(source: string): AsciiTreeNode | null {
     const parent = stack[depth - 1]
     if (!parent) return null
     const node: AsciiTreeNode = { label: match[2].trim(), children: [] }
+    sourceLines?.set(node, index)
     parent.children.push(node)
     stack.length = depth
     stack.push(node)

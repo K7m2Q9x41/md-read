@@ -17,6 +17,7 @@ const cardCopy: Record<string, { kicker: string; mark: string; title: string; ca
   'paper-white': { kicker: '素纸 · 清读', mark: '白', title: '白纸', caption: '留给文字的空白' },
   'bamboo-shadow': { kicker: '宿墨 · 竹青', mark: '竹', title: '竹影', caption: '雨落成痕' },
   'clear-margin': { kicker: '冷白 · 留界', mark: '简', title: '清白', caption: '只留一线分隔' },
+  'sketch-notebook': { kicker: '点阵纸 · 薄荷', mark: '记', title: '手绘手账', caption: '清新手账与柔和标记' },
 }
 
 function selectTheme(theme: MoyueTheme) {
@@ -45,7 +46,7 @@ function themeVars(theme: MoyueTheme) {
     <button v-for="theme in props.themes" :key="theme.manifest.id" class="theme-mini-option" :class="[`theme-mini-option-${theme.manifest.id}`, { selected: props.selectedThemeId === theme.manifest.id }]" :style="themeVars(theme)" type="button" :aria-pressed="props.selectedThemeId === theme.manifest.id" :title="`切换到${theme.manifest.name}`" @click="selectTheme(theme)">
       <span class="theme-mini-option-art"><i /><b>{{ theme.manifest.name.slice(0, 1) }}</b></span>
       <span class="theme-mini-option-copy"><strong>{{ theme.manifest.name }}</strong><small>{{ theme.manifest.mode === 'light' ? '白昼阅读' : '夜间阅读' }}</small></span>
-      <span class="theme-mini-option-check" aria-hidden="true"><AppIcon name="check" :size="10" :stroke-width="2.2" /></span>
+      <span class="theme-mini-option-check" aria-hidden="true"><AppIcon name="check" :size="10" /></span>
     </button>
   </div>
 

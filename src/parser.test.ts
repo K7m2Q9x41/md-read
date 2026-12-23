@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { hashText, makeImplicitMarkdownHeadingsExplicit, parseMarkdown, renderMarkdownFragment } from './parser'
+import { editorDirectoryTrees, hashText, makeImplicitMarkdownHeadingsExplicit, parseMarkdown, renderMarkdownFragment } from './parser'
 import { asciiDiagramToMermaid, asciiTreeToTree, markdownToTree } from './asciiDiagram'
 import { formatClipboardImage, formatClipboardToMarkdown, formatPastedText, isLikelyProseBlock, normalizeMixedOrderedListSource, suggestPastedMarkdownName } from './pasteMarkdown'
 import { resolveMarkdownAssetUrl, splitMarkdownLinkTarget, withRelativePathPrefix } from './fileService'
-import { renderMathMl } from './markdown/shared'
+import { renderMathMl } from './markdown/mathRenderer'
 
 describe('Moyue markdown region parser', () => {
   const source = '# Title\n\nA paragraph.\n\n```mermaid\nflowchart LR\nA --> B\n```'
@@ -14,6 +14,19 @@ describe('Moyue markdown region parser', () => {
     expect(first.regions.map((region) => region.id)).toEqual(second.regions.map((region) => region.id))
     expect(first.headings[0].text).toBe('Title')
     expect(first.regions.map((region) => region.type)).toEqual(['heading', 'paragraph', 'mermaid'])
+  })
+
+  it('identifies standalone bold note labels without marking ordinary prose', () => {
+    const document = parseMarkdown('course.md', '**目标：**\n\n**知识点**：\n\n**提示**和正文：\n\n正文中的**重点：**')
+    expect(document.regions.map(({ metadata }) => metadata?.noteLabel)).toEqual([true, true, undefined, undefined])
+  })
+
+  it('preserves literal Obsidian embeds and standard images with bracketed alt text', () => {
+    const html = renderMarkdownFragment('`![[code.png]]` \\![[escaped.png]] ![[note.md]] ![[alt.png]](standard.png)')
+    expect(html).toContain('<code>![[code.png]]</code>')
+    expect(html).toContain('![[escaped.png]] ![[note.md]]')
+    expect(html).toContain('<img src="standard.png" alt="[alt.png]"')
+    expect(html.match(/<img\b/g)).toHaveLength(1)
   })
 
   it('uses a YAML title when the document has no H1', () => {
@@ -39,7 +52,7 @@ describe('Moyue markdown region parser', () => {
     expect(document.regions[0].metadata?.code).toBe('flowchart TD\nA --> B')
   })
 
-  it('renders inline and block math with KaTeX', () => {
+  it('renders inline and block math with MathJax', () => {
     const document = parseMarkdown('math.md', String.raw`Inline $x^2$.
 
 $$
@@ -381,6 +394,15 @@ $$`)
     expect(fenced.regions[0].asciiTree?.label).toBe('课程目录')
   })
 
+  it('locates directory nodes on their original lines in fenced and bare trees', () => {
+    const source = ['- 1. preceding list', '', '# Heading', '', '  ~~~~text', '  root', '  │', '  └── file', '  ~~~~', '',
+      '├── first', '│   └── file', '', '└── last', '', '```js', 'root', '└── ignored', '```'].join('\r\n')
+    const trees = editorDirectoryTrees(source)
+    expect(trees.map(tree => [tree.startLine, tree.endLine])).toEqual([[5, 9], [11, 14]])
+    expect(trees.map(tree => [...tree.sourceLines].map(([node, offset]) => [node.label, tree.bodyLine + offset])))
+      .toEqual([[['root', 6], ['file', 8]], [['first', 11], ['file', 12], ['last', 14]]])
+  })
+
   it('normalizes plain clipboard text into Markdown lists', () => {
     expect(formatPastedText('标题\r\n\r\n• 第一项\r\n2) 第二项\r\n\r\n')).toBe('标题\n\n- 第一项\n2. 第二项')
   })
@@ -719,4 +741,16 @@ $$`)
     expect(html).toContain('<code>code</code>')
     expect(html).toContain('<table>')
   })
+})
+
+it('keeps editor headings and table offsets available without building preview HTML', () => {
+  const source = '# First\n\nInline $x^2$ and [link](./example.md).\n\n| A | B |\n| --- | --- |\n| 1 | 2 |'
+  const reader = parseMarkdown('editor.md', source)
+  const editor = parseMarkdown('editor.md', source, undefined, { renderHtml: false })
+
+  expect(editor.headings).toEqual(reader.headings)
+  expect(editor.regions).toEqual(reader.regions.map(region => ({ ...region, html: '' })))
+  const table = editor.regions.find(region => region.type === 'table')!
+  expect(source.slice(table.sourceStart, table.sourceEnd)).toContain('| 1 | 2 |')
+  expect(reader.regions.some(region => region.html.includes('href='))).toBe(true)
 })

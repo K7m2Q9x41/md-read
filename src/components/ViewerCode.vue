@@ -1,46 +1,51 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import type { ReaderRegion, ThemeManifest } from '../types'
+import { normalizeCodeLanguage } from '../codeLanguages'
+import { formatJson } from '../formatJson'
 import AppIcon from './AppIcon.vue'
+import CodeFoldButton from './CodeFoldButton.vue'
+import { canHighlightCode, codeLineAtPoint, plainCodeHtml } from '../codeDisplay'
 
 const props = defineProps<{ region: ReaderRegion; themeMode?: ThemeManifest['mode'] }>()
 const emit = defineEmits<{ copied: [] }>()
 const language = computed(() => String(props.region.metadata?.language ?? 'text'))
+const formattedJson = computed(() => normalizeCodeLanguage(language.value) === 'json' ? formatJson(props.region.textContent) : null)
+const showFormatted = ref(false)
+const code = computed(() => (showFormatted.value ? formattedJson.value : null) ?? props.region.textContent)
 
 const highlighted = ref(props.region.html)
 const copied = ref(false)
 const wrapped = ref(true)
+const folded = ref(false)
 const selectedCodeText = ref('')
 const activeCodeLine = ref('')
 let copyTimer: number | null = null
 
-const lineCount = computed(() => Math.max(1, props.region.textContent.split(/\r?\n/).length))
+const lineCount = computed(() => code.value.split(/\r?\n/).length)
 
-async function updateCode() {
+watch(() => props.region, () => { showFormatted.value = false })
+watch([code, language, () => props.themeMode, folded], async ([source, lang, mode, collapsed], _, onCleanup) => {
+  let stale = false
+  onCleanup(() => { stale = true })
+  selectedCodeText.value = ''
+  activeCodeLine.value = ''
+  if (collapsed) return
+  if (!canHighlightCode(source)) {
+    highlighted.value = plainCodeHtml(source)
+    return
+  }
   const { highlightCode } = await import('../highlight')
-  highlighted.value = await highlightCode(props.region.textContent, language.value, props.themeMode)
-}
+  const html = await highlightCode(source, lang, mode)
+  if (!stale) highlighted.value = html
+}, { immediate: true })
 
-onMounted(updateCode)
-watch(() => [props.region, props.themeMode], updateCode)
 onUnmounted(() => {
   if (copyTimer !== null) window.clearTimeout(copyTimer)
 })
 
-async function copyCode() {
-  try {
-    await navigator.clipboard.writeText(props.region.textContent)
-    copied.value = true
-    emit('copied')
-    if (copyTimer !== null) window.clearTimeout(copyTimer)
-    copyTimer = window.setTimeout(() => { copied.value = false }, 1400)
-  } catch {
-    copied.value = false
-  }
-}
 function selectCodeLine(event: MouseEvent) {
-  const line = (event.target as HTMLElement).closest('.line')
-  if (line) activeCodeLine.value = line.textContent?.trimEnd() ?? ''
+  activeCodeLine.value = codeLineAtPoint(event)
 }
 function captureCodeSelection(event: MouseEvent) {
   const body = event.currentTarget as HTMLElement
@@ -66,17 +71,19 @@ async function copyText(text: string) {
   <div class="code-viewer code-frame standalone-code-frame" :data-language="language">
     <div class="code-viewer-toolbar code-toolbar" @click.stop>
       <span class="code-language">
-        <AppIcon name="code" :size="14" :stroke-width="2" />
+        <AppIcon name="code" :size="14" />
         <b>{{ language }}</b>
         <small>{{ lineCount }} 行</small>
       </span>
       <span class="code-toolbar-actions">
-        <button class="code-copy" type="button" @click="copyCode"><AppIcon :name="copied ? 'check' : 'copy'" :size="14" :stroke-width="2" />{{ copied ? '已复制' : '复制全部' }}</button>
+        <CodeFoldButton :expanded="!folded" @toggle="folded = !folded" />
+        <button v-if="formattedJson !== null && formattedJson !== region.textContent" class="code-copy" type="button" @click="showFormatted = !showFormatted">{{ showFormatted ? '查看原文' : '格式化显示' }}</button>
+        <button class="code-copy" type="button" @click="copyText(code)"><AppIcon :name="copied ? 'check' : 'copy'" :size="14" />{{ copied ? '已复制' : '复制全部' }}</button>
         <button class="code-copy" type="button" :disabled="!activeCodeLine" @click="copyText(activeCodeLine)">复制当前行</button>
         <button class="code-copy" type="button" :disabled="!selectedCodeText" @click="copyText(selectedCodeText)">复制选中</button>
         <button class="code-copy code-wrap-toggle" type="button" :class="{ active: wrapped }" @click="wrapped = !wrapped">{{ wrapped ? '横向滚动' : '软换行' }}</button>
       </span>
     </div>
-    <div class="code-viewer-content code-body" :class="{ 'is-wrapped': wrapped }" @click.stop="selectCodeLine" @mouseup.stop="captureCodeSelection" v-html="highlighted" />
+    <div v-if="!folded" class="code-viewer-content code-body" :class="{ 'is-wrapped': wrapped }" @click.stop="selectCodeLine" @mouseup.stop="captureCodeSelection" v-html="highlighted" />
   </div>
 </template>

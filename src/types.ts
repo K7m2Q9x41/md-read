@@ -19,6 +19,7 @@ export interface HeadingItem {
   text: string
   depth: number
   regionId: string
+  sourceLineStart: number
 }
 
 export interface ReaderRegion {
@@ -40,6 +41,7 @@ export interface ReaderDocument {
   title: string
   headings: HeadingItem[]
   regions: ReaderRegion[]
+  regionCount?: number
   wordCount: number
   estimatedReadMinutes: number
   sourceHash: string
@@ -56,7 +58,16 @@ export interface DocumentRecord {
   source?: string
 }
 
+export interface ReadingAnchor {
+  fromOutline?: boolean
+  offset: number
+  snippet: string
+  heading?: string
+  index: number
+}
+
 export interface ReadingProgress {
+  anchor?: ReadingAnchor
   documentId: string
   regionId: string | null
   headingId: string | null
@@ -65,7 +76,20 @@ export interface ReadingProgress {
   updatedAt: number
 }
 
+export interface InkMark {
+  kind: 'circle' | 'underline' | 'arrow' | 'marker' | 'wave' | 'double' | 'star' | 'margin' | 'strike' | 'box' | 'brace' | 'question' | 'alert' | 'done' | 'idea' | 'sticky'
+  weight?: number
+  opacity?: number
+  start: number
+  seed?: number
+  spaceAbove?: number
+  spaceBelow?: number
+  dx?: number
+  dy?: number
+}
+
 export interface Annotation {
+  ink?: InkMark
   id: string
   documentId: string
   regionId: string

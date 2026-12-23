@@ -1,6 +1,13 @@
 use arboard::{Clipboard, ImageData};
+#[cfg(target_os = "windows")]
+mod windows_clipboard;
+#[cfg(target_os = "windows")]
+pub use windows_clipboard::run_clipboard_child;
 mod web_preview;
+pub mod diagnostics;
 mod file_open;
+mod file_move;
+mod document_store;
 #[cfg(target_os = "windows")]
 pub use file_open::run_picker_child;
 mod knowledge_embedding;
@@ -36,7 +43,10 @@ fn tracked_directory(path: String, marker_paths: Option<Vec<String>>, stop: bool
         return handle_path(&files[&path]);
     }
     #[cfg(not(target_os = "windows"))]
-    Ok(path)
+    {
+        let _ = marker_paths;
+        Ok(path)
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -145,7 +155,77 @@ fn remove_managed_asset(markdown_path: String, asset_path: String) -> Result<(),
 
 #[tauri::command]
 fn exit_app(app: tauri::AppHandle) {
+    diagnostics::record("exit requested");
     app.exit(0);
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemDeleteResult {
+    removed_images: usize,
+    failed_images: usize,
+}
+
+#[tauri::command]
+async fn delete_system_entry(
+    path: String,
+    is_directory: bool,
+    expected_source: Option<String>,
+    images: Vec<String>,
+) -> Result<SystemDeleteResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        delete_system_path(Path::new(&path), is_directory, expected_source.as_deref(), &images)
+    }).await.map_err(|error| format!("删除任务失败：{error}"))?
+}
+
+fn delete_system_path(
+    target: &Path,
+    is_directory: bool,
+    expected_source: Option<&str>,
+    images: &[String],
+) -> Result<SystemDeleteResult, String> {
+    use std::fs;
+
+    if !target.is_absolute() || target.parent().is_none() || target.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+        return Err("只能删除具有绝对路径的非根目录文件或文件夹".into());
+    }
+    let target = target.components().collect::<PathBuf>();
+    let metadata = fs::symlink_metadata(&target).map_err(|error| format!("无法读取删除目标：{error}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("无法删除重解析点或目录链接".into());
+        }
+    }
+    if (is_directory && !metadata.is_dir()) || (!is_directory && !metadata.is_file()) {
+        return Err("删除目标的类型已变化，请刷新后重试".into());
+    }
+    let resolved = target.canonicalize().map_err(|error| format!("无法解析删除路径：{error}"))?;
+    let parent = resolved.parent().ok_or("不能删除系统根目录")?;
+    let cleanup = !images.is_empty() && !is_directory && expected_source.is_some()
+        && matches!(resolved.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("md" | "markdown" | "qmd"));
+    if cleanup && fs::read_to_string(&resolved).ok().as_deref() != expected_source {
+        return Err("文档在确认后发生了修改，请重新检查并确认删除".into());
+    }
+
+    if is_directory { fs::remove_dir_all(&target) } else { fs::remove_file(&target) }
+        .map_err(|error| format!("系统删除失败：{error}"))?;
+    let mut result = SystemDeleteResult { removed_images: 0, failed_images: 0 };
+    if cleanup {
+        let directory = parent.join(".moyue-assets");
+        for name in images {
+            let asset = directory.join(name);
+            let direct_child = Path::new(name).file_name().is_some_and(|file_name| file_name == std::ffi::OsStr::new(name));
+            let allowed = direct_child && name.starts_with("download-") && (is_image(&asset)
+                || matches!(asset.extension().and_then(|ext| ext.to_str()), Some("jif" | "jiff" | "jfif")))
+                && asset.canonicalize().ok().as_ref() == Some(&asset);
+            if allowed && fs::remove_file(asset).is_ok() { result.removed_images += 1; }
+            else { result.failed_images += 1; }
+        }
+    }
+    Ok(result)
 }
 
 fn is_image(path: &Path) -> bool {
@@ -172,7 +252,7 @@ struct ClipboardImage {
     mime: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct ClipboardSnapshot {
     kind: String,
     signature: String,
@@ -238,24 +318,28 @@ fn read_clipboard_snapshot_inner() -> Result<ClipboardSnapshot, String> {
     }
 
     let image = clipboard.get_image().map_err(|error| format!("读取系统剪贴板失败：{error}"))?;
-    let raw = image.bytes.into_owned();
-    if raw.is_empty() || image.width == 0 || image.height == 0 {
+    let signature = image_clipboard_signature(image.width, image.height, &image.bytes);
+    Ok(ClipboardSnapshot {
+        signature: format!("image:{signature}"),
+        kind: "image".into(),
+        text: None,
+        html: None,
+        bytes: Some(encode_clipboard_image(image)?),
+        mime: Some("image/png".into()),
+    })
+}
+
+fn encode_clipboard_image(image: ImageData<'_>) -> Result<Vec<u8>, String> {
+    if image.bytes.is_empty() || image.width == 0 || image.height == 0 {
         return Err("剪贴板里没有可读取的内容".into());
     }
-    let rgba = image::RgbaImage::from_raw(image.width as u32, image.height as u32, raw.clone())
+    let rgba = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.bytes.into_owned())
         .ok_or_else(|| "剪贴板图片格式无效".to_string())?;
     let mut encoded = Vec::new();
     image::DynamicImage::ImageRgba8(rgba)
         .write_to(&mut std::io::Cursor::new(&mut encoded), image::ImageFormat::Png)
         .map_err(|error| format!("编码剪贴板图片失败：{error}"))?;
-    Ok(ClipboardSnapshot {
-        signature: format!("image:{}", image_clipboard_signature(image.width, image.height, &raw)),
-        kind: "image".into(),
-        text: None,
-        html: None,
-        bytes: Some(encoded),
-        mime: Some("image/png".into()),
-    })
+    Ok(encoded)
 }
 
 fn read_clipboard_signature_inner() -> Result<Option<ClipboardSignature>, String> {
@@ -291,7 +375,11 @@ fn read_clipboard_signature_inner() -> Result<Option<ClipboardSignature>, String
 }
 
 #[tauri::command]
-fn read_clipboard_snapshot() -> Result<Option<ClipboardSnapshot>, String> {
+async fn read_clipboard_snapshot() -> Result<Option<ClipboardSnapshot>, String> {
+    #[cfg(target_os = "windows")]
+    return tauri::async_runtime::spawn_blocking(windows_clipboard::read)
+        .await.map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "windows"))]
     Ok(read_clipboard_snapshot_inner().ok())
 }
 
@@ -320,13 +408,21 @@ fn read_clipboard_signature() -> Result<Option<ClipboardSignature>, String> {
 
 #[tauri::command]
 fn read_clipboard_image() -> Result<ClipboardImage, String> {
-    let snapshot = read_clipboard_snapshot_inner()?;
-    if snapshot.kind != "image" {
-        return Err("剪贴板里没有图片".into());
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSPasteboardTypePNG;
+
+        // arboard's macOS image reader requests TIFF, but some apps publish PNG only.
+        let data = unsafe { NSPasteboard::generalPasteboard().dataForType(NSPasteboardTypePNG) };
+        if let Some(bytes) = data.map(|data| data.to_vec()).filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n")) {
+            return Ok(ClipboardImage { bytes, mime: "image/png".into() });
+        }
     }
+    let mut clipboard = Clipboard::new().map_err(|error| format!("连接系统剪贴板失败：{error}"))?;
+    let image = clipboard.get_image().map_err(|error| format!("读取系统剪贴板失败：{error}"))?;
     Ok(ClipboardImage {
-        bytes: snapshot.bytes.unwrap_or_default(),
-        mime: snapshot.mime.unwrap_or_else(|| "image/png".into()),
+        bytes: encode_clipboard_image(image)?,
+        mime: "image/png".into(),
     })
 }
 
@@ -373,6 +469,37 @@ struct RemoteImage {
     mime: String,
 }
 
+fn image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return Some("image/avif");
+        }
+        if brand == b"heic" || brand == b"heix" || brand == b"mif1" {
+            return Some("image/heic");
+        }
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return Some("image/x-icon");
+    }
+    None
+}
+
 fn is_safe_remote_image_url(url: &reqwest::Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
         return false;
@@ -409,15 +536,20 @@ async fn download_remote_image(url: String) -> Result<RemoteImage, String> {
     if response.content_length().unwrap_or(0) > 20 * 1024 * 1024 {
         return Err("图片超过 20 MB，已跳过下载".into());
     }
-    let mime = response.headers().get(reqwest::header::CONTENT_TYPE)
+    let declared_mime = response.headers().get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok()).and_then(|value| value.split(';').next())
-        .unwrap_or("image/jpeg").to_string();
-    if !mime.starts_with("image/") {
-        return Err("远程地址没有返回图片".into());
-    }
+        .unwrap_or("").to_string();
     let bytes = response.bytes().await.map_err(|error| format!("读取图片失败：{error}"))?;
     if bytes.len() > 20 * 1024 * 1024 {
         return Err("图片超过 20 MB，已跳过下载".into());
+    }
+    let mime = if declared_mime.starts_with("image/") {
+        declared_mime
+    } else {
+        image_mime_from_bytes(&bytes).unwrap_or("").to_string()
+    };
+    if !mime.starts_with("image/") {
+        return Err("远程地址没有返回图片".into());
     }
     Ok(RemoteImage { bytes: bytes.to_vec(), mime })
 }
@@ -471,6 +603,9 @@ struct AiChatRequest {
     model: String,
     api_key: Option<String>,
     messages: Vec<AiChatMessage>,
+    reasoning: Option<serde_json::Value>,
+    temperature: Option<f64>,
+    format: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -487,14 +622,19 @@ fn parse_ollama_models(body: &str) -> Result<Vec<String>, String> {
         .map(str::trim).filter(|name| !name.is_empty()).map(str::to_string).collect())
 }
 
-#[tauri::command]
-async fn ollama_models(base_url: String) -> Result<Vec<String>, String> {
+fn ollama_metadata_endpoint(base_url: &str, endpoint: &str) -> Result<reqwest::Url, String> {
     let mut url = reqwest::Url::parse(base_url.trim()).map_err(|error| format!("Ollama 服务地址无效：{error}"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() || !url.username().is_empty() {
         return Err("Ollama 服务地址必须是 HTTP 或 HTTPS 地址，且不能包含用户名密码".into());
     }
     let base_path = url.path().trim_end_matches('/').trim_end_matches("/api/chat").trim_end_matches("/api/tags");
-    url.set_path(&format!("{base_path}/api/tags"));
+    url.set_path(&format!("{base_path}/api/{endpoint}"));
+    Ok(url)
+}
+
+#[tauri::command]
+async fn ollama_models(base_url: String) -> Result<Vec<String>, String> {
+    let url = ollama_metadata_endpoint(&base_url, "tags")?;
     let response = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()
         .map_err(|error| format!("创建 Ollama 请求失败：{error}"))?
         .get(url).send().await.map_err(|error| format!("连接 Ollama 失败：{error}"))?;
@@ -502,6 +642,84 @@ async fn ollama_models(base_url: String) -> Result<Vec<String>, String> {
     let body = response.text().await.map_err(|error| format!("读取 Ollama 响应失败：{error}"))?;
     if !status.is_success() { return Err(format!("Ollama 服务返回 {status}")); }
     parse_ollama_models(&body)
+}
+
+#[tauri::command]
+async fn openai_models(base_url: String, api_key: String) -> Result<Vec<String>, String> {
+    let mut url = reqwest::Url::parse(base_url.trim()).map_err(|_| "AI 服务地址无效")?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err("AI 服务地址必须是 HTTP 或 HTTPS 地址，且不能包含用户名密码".into());
+    }
+    let path = url.path().trim_end_matches('/');
+    let base_path = if path.to_ascii_lowercase().ends_with("/chat/completions") {
+        &path[..path.len() - "/chat/completions".len()]
+    } else {
+        path
+    };
+    url.set_path(&format!("{base_path}/models"));
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none()).build().map_err(|error| error.to_string())?;
+    let request = client.get(url);
+    let request = if api_key.trim().is_empty() { request } else { request.bearer_auth(api_key.trim()) };
+    let response = request.send().await.map_err(|_| "无法连接 AI 服务")?;
+    if !response.status().is_success() {
+        return Err(format!("AI 服务返回 {}", response.status()));
+    }
+    let payload: serde_json::Value = response.json().await.map_err(|_| "模型列表不是有效 JSON")?;
+    let models = payload.get("data").and_then(serde_json::Value::as_array).ok_or("AI 服务没有返回模型列表")?;
+    Ok(models.iter().filter_map(|model| model.get("id").and_then(serde_json::Value::as_str))
+        .map(str::trim).filter(|id| !id.is_empty()).map(str::to_string).collect())
+}
+
+#[tauri::command]
+async fn ollama_model_thinking(base_url: String, model: String) -> Result<serde_json::Value, String> {
+    let url = ollama_metadata_endpoint(&base_url, "show")?;
+    let response = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()
+        .map_err(|error| format!("创建 Ollama 请求失败：{error}"))?
+        .post(url).json(&serde_json::json!({ "model": model.trim() })).send().await
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| format!("无法读取 Ollama 模型能力：{error}"))?;
+    let payload: serde_json::Value = response.json().await.map_err(|error| format!("Ollama 响应不是有效 JSON：{error}"))?;
+    Ok(serde_json::json!({ "thinking": payload.get("thinking") }))
+}
+
+#[tauri::command]
+fn prepare_knowledge_voice(webview: tauri::Webview) -> Result<(), String> {
+    if webview.label() != "main" { return Err("仅阅读器可使用实时语音".into()); }
+    #[cfg(target_os = "macos")]
+    if !media_permission::ready() { return Err("当前 WebKit 未能隔离网页预览的麦克风权限。".into()); }
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_knowledge_voice(webview: tauri::Webview, api_key: String, sdp: String) -> Result<String, String> {
+    use reqwest::multipart::{Form, Part};
+    prepare_knowledge_voice(webview)?;
+    if api_key.trim().is_empty() || !sdp.starts_with("v=0") || sdp.len() > 100_000 {
+        return Err("实时语音连接参数无效".into());
+    }
+    let session = serde_json::json!({
+        "type": "realtime", "model": "gpt-realtime", "output_modalities": ["audio"],
+        "audio": {
+            "input": {
+                "transcription": { "model": "gpt-4o-mini-transcribe", "language": "zh" },
+                "turn_detection": { "type": "server_vad", "create_response": false, "interrupt_response": true }
+            },
+            "output": { "voice": "marin" }
+        }
+    });
+    let offer = Part::text(sdp).mime_str("application/sdp").map_err(|error| error.to_string())?;
+    let config = Part::text(session.to_string()).mime_str("application/json").map_err(|error| error.to_string())?;
+    let response = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(20)).build().map_err(|error| error.to_string())?
+        .post("https://api.openai.com/v1/realtime/calls").bearer_auth(api_key.trim())
+        .multipart(Form::new().part("sdp", offer).part("session", config))
+        .send().await.map_err(|error| format!("无法连接实时语音服务：{error}"))?;
+    let status = response.status();
+    if !status.is_success() { return Err(format!("实时语音服务返回 {status}")); }
+    let answer = response.text().await.map_err(|error| format!("无法读取语音连接响应：{error}"))?;
+    if !answer.starts_with("v=0") { return Err("实时语音服务未返回有效的 SDP".into()); }
+    Ok(answer)
 }
 
 #[tauri::command]
@@ -531,11 +749,22 @@ async fn ai_chat(request: AiChatRequest) -> Result<AiChatResponse, String> {
         "role": message.role,
         "content": message.content,
     })).collect();
-    let payload = if provider == "ollama" {
-        serde_json::json!({ "model": &model, "messages": messages, "stream": false, "options": { "temperature": 0.2 } })
+    let mut payload = serde_json::json!({ "model": &model, "messages": messages, "stream": false });
+    if provider == "ollama" {
+        payload["options"] = serde_json::json!({ "temperature": request.temperature.unwrap_or(0.2) });
+        if let Some(format) = request.format {
+            payload["format"] = format;
+        }
+        if let Some(value) = request.reasoning.filter(|value| value.is_boolean() || value.is_string()) {
+            payload["think"] = value;
+        }
     } else {
-        serde_json::json!({ "model": &model, "messages": messages, "stream": false, "temperature": 0.2 })
-    };
+        if let Some(value) = request.reasoning.filter(|value| matches!(value.as_str(), Some("low" | "medium" | "high"))) {
+            payload["reasoning_effort"] = value;
+        } else if let Some(temperature) = request.temperature {
+            payload["temperature"] = serde_json::json!(temperature);
+        }
+    }
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(120)).build()
         .map_err(|error| format!("创建 AI 请求失败：{error}"))?;
     let mut builder = client.post(endpoint).json(&payload);
@@ -544,9 +773,15 @@ async fn ai_chat(request: AiChatRequest) -> Result<AiChatResponse, String> {
             builder = builder.bearer_auth(key.trim());
         }
     }
-    let response = builder.send().await.map_err(|error| format!("连接 AI 服务失败：{error}"))?;
+    let response = builder.send().await.map_err(|error| {
+        if error.is_timeout() { "等待 AI 服务回复超时（120 秒）".into() }
+        else { format!("连接 AI 服务失败：{error}") }
+    })?;
     let status = response.status();
-    let body = response.text().await.map_err(|error| format!("读取 AI 响应失败：{error}"))?;
+    let body = response.text().await.map_err(|error| {
+        if error.is_timeout() { "等待 AI 服务回复超时（120 秒）".into() }
+        else { format!("读取 AI 响应失败：{error}") }
+    })?;
     if !status.is_success() {
         let detail = body.chars().take(600).collect::<String>();
         return Err(if detail.is_empty() { format!("AI 服务返回 {status}") } else { format!("AI 服务返回 {status}：{detail}") });
@@ -559,6 +794,33 @@ async fn ai_chat(request: AiChatRequest) -> Result<AiChatResponse, String> {
     }.unwrap_or("").trim().to_string();
     if text.is_empty() { return Err("AI 服务没有返回文本内容".into()); }
     Ok(AiChatResponse { text, model, provider })
+}
+
+// 知识库工具：抓取公开 http/https 文本内容，供「网页抓取 / 联网检索」工具使用。
+// 与下载远程图片共用同一套 SSRF 防护，拒绝内网与环回地址。
+#[tauri::command]
+async fn tool_fetch(url: String) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|error| format!("地址无效：{error}"))?;
+    if !is_safe_remote_image_url(&parsed) {
+        return Err("只允许访问公开的 HTTP 或 HTTPS 地址".into());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if is_safe_remote_image_url(attempt.url()) { attempt.follow() } else { attempt.stop() }
+        }))
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("Mozilla/5.0 MoyueReader/0.1")
+        .build()
+        .map_err(|error| format!("创建请求失败：{error}"))?;
+    let response = client.get(parsed).send().await.map_err(|error| format!("请求失败：{error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("服务返回 {}", response.status()));
+    }
+    let bytes = response.bytes().await.map_err(|error| format!("读取响应失败：{error}"))?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err("响应内容超过 2 MB，已跳过".into());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn remote_image_referer(url: &reqwest::Url) -> Option<&'static str> {
@@ -642,21 +904,22 @@ async fn read_remote_image(url: String) -> Result<RemoteImage, String> {
     if response.content_length().unwrap_or(0) > 20 * 1024 * 1024 {
         return Err("图片超过 20 MB，已跳过下载".into());
     }
-    let mime = response
+    let declared_mime = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .map(str::to_string);
-    if let Some(value) = &mime {
-        if !value.starts_with("image/") {
-            return Err("远程地址没有返回图片".into());
-        }
-    }
-    let mime = mime.unwrap_or_else(|| "image/jpeg".into());
     let bytes = response.bytes().await.map_err(|error| format!("读取图片失败：{error}"))?;
     if bytes.len() > 20 * 1024 * 1024 {
         return Err("图片超过 20 MB，已跳过下载".into());
+    }
+    let mime = match declared_mime {
+        Some(value) if value.starts_with("image/") => value,
+        _ => image_mime_from_bytes(&bytes).unwrap_or("").to_string(),
+    };
+    if !mime.starts_with("image/") {
+        return Err("远程地址没有返回图片".into());
     }
     Ok(RemoteImage { bytes: bytes.to_vec(), mime })
 }
@@ -947,25 +1210,27 @@ pub fn run() {
             file_open::focus_main_window(app);
         }))
         .setup(|app| {
+            diagnostics::install(app);
+            #[cfg(target_os = "macos")]
+            media_permission::install(app);
             let cwd = std::env::current_dir()?;
             file_open::queue_files(app.handle(), file_open::markdown_paths(std::env::args().skip(1), &cwd));
             Ok(())
-        })
-        .on_page_load(|webview, payload| {
-            if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Finished {
-                if let Err(error) = webview.window().show() {
-                    eprintln!("无法显示墨阅主窗口：{error}");
-                }
-            }
         })
         .manage(DirectoryHandles::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_sql::Builder::default().build())
-        .invoke_handler(tauri::generate_handler![file_open::take_open_files, file_open::pick_markdown_files, knowledge_embedding::knowledge_embedding_digest, knowledge_embedding::knowledge_embed, tracked_directory, write_markdown_checked, remove_managed_asset, exit_app, allow_asset_directory, read_local_image, read_clipboard_image, read_clipboard_snapshot, read_clipboard_rich_text, read_clipboard_signature, write_clipboard_snapshot, read_remote_image, download_remote_image, upload_piclist_image, ollama_models, ai_chat, open_directory, reveal_file, open_external_url, web_preview::web_preview, pandoc_import_document, pandoc_export_document, export_html_to_pdf])
+        .invoke_handler(tauri::generate_handler![document_store::change_document, file_open::take_open_files, file_open::pick_markdown_files, file_move::move_path_without_overwrite, file_move::move_markdown_with_assets, knowledge_embedding::knowledge_embedding_digest, knowledge_embedding::knowledge_embed, tracked_directory, write_markdown_checked, remove_managed_asset, delete_system_entry, exit_app, allow_asset_directory, read_local_image, read_clipboard_image, read_clipboard_snapshot, read_clipboard_rich_text, read_clipboard_signature, write_clipboard_snapshot, read_remote_image, download_remote_image, upload_piclist_image, ollama_models, openai_models, ollama_model_thinking, prepare_knowledge_voice, start_knowledge_voice, ai_chat, tool_fetch, open_directory, reveal_file, open_external_url, web_preview::web_preview, web_preview::ai_web_storage, pandoc_import_document, pandoc_export_document, export_html_to_pdf])
         .build(tauri::generate_context!())
         .expect("error while building Moyue application")
         .run(|_app, _event| {
+            match &_event {
+                tauri::RunEvent::Exit => diagnostics::record("event loop exited"),
+                tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { .. }, .. }
+                    if label == "main" => diagnostics::record("main window close requested"),
+                _ => {}
+            }
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { urls } = _event {
                 let paths = urls.into_iter().filter_map(|url| url.to_file_path().ok())
@@ -976,8 +1241,38 @@ pub fn run() {
         });
 }
 
+#[cfg(target_os = "macos")]
+mod media_permission;
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn system_delete_removes_the_selected_entry_and_only_managed_downloads() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("note.md");
+        let directory = root.path().join(".moyue-assets");
+        let download = "download-01234567-89ab-cdef-0123-456789abcdef-1.png";
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(&target, "# Note").unwrap();
+        std::fs::write(directory.join(download), "image").unwrap();
+        std::fs::write(directory.join("keep.png"), "image").unwrap();
+
+        let images = [download.into(), "keep.png".into()];
+        assert!(super::delete_system_path(&target, false, Some("old note"), &images).is_err());
+        assert!(target.is_file());
+        let result = super::delete_system_path(&target, false, Some("# Note"), &images).unwrap();
+        assert_eq!((result.removed_images, result.failed_images), (1, 1));
+        assert!(!target.exists());
+        assert!(directory.join("keep.png").is_file());
+
+        let folder = root.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("child.md"), "child").unwrap();
+        assert!(super::delete_system_path(&folder, false, None, &[]).is_err());
+        super::delete_system_path(&folder, true, None, &[]).unwrap();
+        assert!(!folder.exists());
+        assert!(directory.is_dir());
+    }
     use super::{is_allowed_external_url, is_image, is_safe_remote_image_url, is_supported_remote_image, pandoc_export_format, pandoc_import_extension, parse_ollama_models, remote_image_referer, remove_managed_asset};
 
     #[test]
@@ -1029,6 +1324,20 @@ mod tests {
     fn only_reads_images() {
         assert!(is_image(Path::new("cover.PNG")));
         assert!(!is_image(Path::new("notes.md")));
+    }
+
+    #[test]
+    fn detects_image_mime_from_magic_bytes() {
+        use super::image_mime_from_bytes;
+        assert_eq!(image_mime_from_bytes(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F']), Some("image/jpeg"));
+        assert_eq!(image_mime_from_bytes(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]), Some("image/png"));
+        assert_eq!(image_mime_from_bytes(b"GIF89a......"), Some("image/gif"));
+        assert_eq!(image_mime_from_bytes(b"RIFF----WEBPVP8 "), Some("image/webp"));
+        assert_eq!(image_mime_from_bytes(b"BM............"), Some("image/bmp"));
+        assert_eq!(image_mime_from_bytes(&[0x00, 0x00, 0x00, 0x20, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f']), Some("image/avif"));
+        assert_eq!(image_mime_from_bytes(&[0x00, 0x00, 0x01, 0x00]), Some("image/x-icon"));
+        assert_eq!(image_mime_from_bytes(b"not an image at all"), None);
+        assert_eq!(image_mime_from_bytes(b""), None);
     }
 
     #[test]

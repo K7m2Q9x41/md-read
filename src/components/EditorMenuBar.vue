@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref } from 'vue'
-import ArcoDropdown from './ArcoDropdown.vue'
+import AppDropdown from './AppDropdown.vue'
+import AppIcon from './AppIcon.vue'
 
 type Item = { label?: string; action?: () => void; shortcut?: string; disabled?: boolean; separator?: boolean; checkable?: boolean; checked?: boolean; children?: Item[] }
 type Group = { label: string; items: Item[] }
@@ -42,7 +43,7 @@ function navigate(event: KeyboardEvent, group: string, nested = false) {
       closeSubmenu()
       return
     }
-    open.value = null
+    dropdownRefs.value[group]?.close()
     menuTrigger(group)?.focus()
     return
   }
@@ -90,26 +91,26 @@ function select(item: Item, group: string, nested = false) {
 <template>
   <nav ref="root" class="editor-menu-bar" aria-label="编辑菜单">
     <div v-for="group in groups" :key="group.label" class="editor-menu-group">
-      <ArcoDropdown :ref="instance => setDropdownRef(group.label, instance)" panel-class="editor-menu-popover" :popup-container="root || undefined" @visible-change="(next) => { open = next ? group.label : (open === group.label ? null : open); if (!next) submenu = null }">
+      <AppDropdown :ref="instance => setDropdownRef(group.label, instance)" panel-class="editor-menu-popover" :popup-container="root || undefined" @visible-change="(next) => { open = next ? group.label : (open === group.label ? null : open); if (!next) submenu = null }">
         <button class="editor-menu-trigger" :data-menu-trigger="group.label" type="button" :aria-expanded="open === group.label" aria-haspopup="menu">{{ group.label }}</button>
         <template #menu>
           <div role="menu" :aria-label="group.label" @keydown="navigate($event, group.label)">
             <template v-for="(item, index) in group.items" :key="item.label ?? `separator-${index}`">
               <div v-if="item.separator" class="editor-menu-separator" role="separator" />
-              <button v-else :data-submenu-key="item.children ? `${group.label}:${index}` : undefined" :data-submenu-trigger="item.children ? 'true' : undefined" :role="item.checkable ? 'menuitemcheckbox' : 'menuitem'" :aria-haspopup="item.children ? 'menu' : undefined" :aria-expanded="item.children ? submenu?.key === `${group.label}:${index}` : undefined" type="button" :aria-checked="item.checkable ? item.checked : undefined" :disabled="item.disabled" @mouseenter="item.children ? showSubmenu(group.label, item, index, $event.currentTarget as HTMLButtonElement) : (submenu = null)" @click="item.children ? showSubmenu(group.label, item, index, $event.currentTarget as HTMLButtonElement) : select(item, group.label)"><span class="editor-menu-label"><i v-if="item.checkable" aria-hidden="true">{{ item.checked ? '✓' : '' }}</i>{{ item.label }}</span><kbd v-if="item.shortcut">{{ item.shortcut }}</kbd><span v-if="item.children" class="editor-menu-chevron" aria-hidden="true">›</span></button>
+              <button v-else :data-submenu-key="item.children ? `${group.label}:${index}` : undefined" :data-submenu-trigger="item.children ? 'true' : undefined" :role="item.checkable ? 'menuitemcheckbox' : 'menuitem'" :aria-haspopup="item.children ? 'menu' : undefined" :aria-expanded="item.children ? submenu?.key === `${group.label}:${index}` : undefined" type="button" :aria-checked="item.checkable ? item.checked : undefined" :disabled="item.disabled" @mouseenter="item.children ? showSubmenu(group.label, item, index, $event.currentTarget as HTMLButtonElement) : (submenu = null)" @click="item.children ? showSubmenu(group.label, item, index, $event.currentTarget as HTMLButtonElement) : select(item, group.label)"><span class="editor-menu-label"><span v-if="item.checkable" class="editor-menu-check" aria-hidden="true"><AppIcon v-if="item.checked" name="check" :size="12" /></span>{{ item.label }}</span><kbd v-if="item.shortcut">{{ item.shortcut }}</kbd><AppIcon v-if="item.children" name="chevron-right" class="editor-menu-chevron" :size="12" /></button>
             </template>
           </div>
         </template>
-      </ArcoDropdown>
+      </AppDropdown>
     </div>
     <slot />
     <Teleport to="body">
       <div v-if="submenu" class="editor-menu-subpopover" role="menu" :aria-label="submenu.label" :style="{ left: `${submenu.left}px`, top: `${submenu.top}px`, width: `${submenu.width}px` }" @mousedown.stop @pointerdown.stop @click.stop @keydown="navigate($event, submenu.group, true)">
-        <button class="editor-menu-submenu-back" type="button" role="menuitem" @click="closeSubmenu"><span aria-hidden="true">‹</span>{{ submenu.label }}<small>返回</small></button>
+        <button class="editor-menu-submenu-back" type="button" role="menuitem" @click="closeSubmenu"><AppIcon name="chevron-left" :size="12" />{{ submenu.label }}<small>返回</small></button>
         <div class="editor-menu-separator" role="separator" />
         <template v-for="(item, index) in submenu.items" :key="item.label ?? `separator-${index}`">
           <div v-if="item.separator" class="editor-menu-separator" role="separator" />
-          <button v-else :role="item.checkable ? 'menuitemcheckbox' : 'menuitem'" type="button" :aria-checked="item.checkable ? item.checked : undefined" :disabled="item.disabled" @click="select(item, submenu.group, true)"><span class="editor-menu-label"><i v-if="item.checkable" aria-hidden="true">{{ item.checked ? '✓' : '' }}</i>{{ item.label }}</span><kbd v-if="item.shortcut">{{ item.shortcut }}</kbd></button>
+          <button v-else :role="item.checkable ? 'menuitemcheckbox' : 'menuitem'" type="button" :aria-checked="item.checkable ? item.checked : undefined" :disabled="item.disabled" @click="select(item, submenu.group, true)"><span class="editor-menu-label"><span v-if="item.checkable" class="editor-menu-check" aria-hidden="true"><AppIcon v-if="item.checked" name="check" :size="12" /></span>{{ item.label }}</span><kbd v-if="item.shortcut">{{ item.shortcut }}</kbd></button>
         </template>
       </div>
     </Teleport>
@@ -121,7 +122,7 @@ function select(item: Item, group: string, nested = false) {
 .editor-menu-group { position: relative; }
 .editor-menu-trigger { padding: 7px 12px; border-radius: 5px; background: transparent; color: var(--ink); font: 13px var(--ui-font); }
 .editor-menu-trigger:hover, .editor-menu-trigger[aria-expanded='true'] { background: var(--accent-soft); }
-.editor-menu-popover { position: absolute; z-index: 30; top: 100%; left: 0; min-width: 200px; max-height: min(65vh, 540px); overflow-y: auto; padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); box-shadow: 0 10px 28px #0003; }
+.editor-menu-bar :deep(.editor-menu-popover) { min-width: 200px; max-height: min(65vh, 540px); overflow-y: auto; padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); box-shadow: 0 10px 28px #0003; }
 .editor-menu-subpopover { position: fixed; z-index: 1000; min-width: min(220px, calc(100vw - 16px)); max-width: calc(100vw - 16px); max-height: min(65vh, 540px); overflow: auto; padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); box-shadow: 0 10px 28px #0003; }
 .editor-menu-popover button { display: flex; align-items: center; justify-content: space-between; gap: 24px; width: 100%; padding: 8px 10px; border-radius: 4px; background: transparent; color: var(--ink); font: 13px var(--ui-font); text-align: left; white-space: nowrap; }
 .editor-menu-subpopover button { display: flex; align-items: center; justify-content: space-between; gap: 24px; width: 100%; padding: 8px 10px; border-radius: 4px; background: transparent; color: var(--ink); font: 13px var(--ui-font); text-align: left; white-space: nowrap; }
@@ -130,12 +131,12 @@ function select(item: Item, group: string, nested = false) {
 .editor-menu-popover button:disabled { opacity: .4; }
 .editor-menu-subpopover button:disabled { opacity: .4; }
 .editor-menu-subpopover .editor-menu-submenu-back { justify-content: flex-start; gap: 8px; font-weight: 600; }
-.editor-menu-submenu-back > span { color: var(--accent); font-size: 18px; }
+.editor-menu-submenu-back > .app-icon { color: var(--accent); }
 .editor-menu-submenu-back small { margin-left: auto; color: var(--muted); font: 11px var(--ui-font); }
 .editor-menu-popover kbd { color: var(--muted); font: 11px var(--ui-font); }
 .editor-menu-subpopover kbd { color: var(--muted); font: 11px var(--ui-font); }
 .editor-menu-label { display: inline-flex; align-items: center; gap: 7px; }
-.editor-menu-label i { display: inline-grid; width: 12px; place-items: center; color: var(--accent); font: 700 12px var(--ui-font); font-style: normal; }
-.editor-menu-chevron { margin-left: auto; color: var(--muted); font: 18px/1 var(--ui-font); }
+.editor-menu-check { display: inline-grid; width: 12px; place-items: center; color: var(--accent); }
+.editor-menu-chevron { margin-left: auto; color: var(--muted); }
 .editor-menu-separator { height: 1px; margin: 5px 6px; background: var(--border); }
 </style>

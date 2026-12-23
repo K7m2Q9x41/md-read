@@ -1,23 +1,26 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { AiWebModel } from '../aiWebModels'
 import type { Annotation, ReaderRegion, ThemeManifest } from '../types'
+import ReaderInk from './ReaderInk.vue'
 import MermaidBlock from './MermaidBlock.vue'
 import TreeDiagram from './TreeDiagram.vue'
 import AppIcon from './AppIcon.vue'
-import IconButton from './IconButton.vue'
+import CodeFoldButton from './CodeFoldButton.vue'
 import MarkdownContent from './MarkdownContent.vue'
 import { asciiDiagramToMermaid, asciiTreeToTree } from '../asciiDiagram'
 import { parseComparisonLayout } from '../comparisonLayout'
-import { renderMathMl } from '../markdown/shared'
+import { canHighlightCode, codeLineAtPoint, isLongCodeBlock } from '../codeDisplay'
 
-const props = defineProps<{ region: ReaderRegion; annotations?: Annotation[]; focused: boolean; active: boolean; focusDistance?: number; themeMode?: ThemeManifest['mode']; themeKey?: string }>()
-const emit = defineEmits<{ focus: []; openViewer: []; 'open-link': [url: string]; 'code-copied': []; 'math-copied': []; 'math-copy-failed': []; 'toggle-task': []; 'copy-image': [] }>()
+const props = defineProps<{ region: ReaderRegion; annotations?: Annotation[]; focused: boolean; active: boolean; focusDistance?: number; themeMode?: ThemeManifest['mode']; themeKey?: string; treeExpansionRequest?: { open: boolean }; aiPreviews?: readonly { id: AiWebModel['id'] }[] }>()
+const emit = defineEmits<{ focus: []; openViewer: [region?: ReaderRegion]; 'open-link': [url: string]; 'search-term': [request: { term: string; model: AiWebModel }]; 'code-copied': []; 'math-copied': []; 'math-copy-failed': []; 'toggle-task': []; 'copy-image': [] }>()
 const codeLanguage = computed(() => String(props.region.metadata?.language ?? 'text'))
 const proseCodeLanguage = computed(() => /^(?:text|plaintext|markdown|md)$/i.test(codeLanguage.value))
 const asciiDiagramCandidate = computed(() => props.region.type === 'code' && proseCodeLanguage.value)
 const highlighted = ref(props.region.html)
 const copied = ref(false)
 const wrapped = ref(true)
+const codeFolded = ref(props.region.type === 'code' && isLongCodeBlock(props.region.textContent))
 const selectedCodeText = ref('')
 const activeCodeLine = ref('')
 let copyTimer: number | null = null
@@ -40,6 +43,7 @@ function highlightedHtml(source: string) {
   const root = document.createElement('div')
   root.innerHTML = source
   for (const annotation of regionAnnotations.value) {
+    if (annotation.ink) continue
     const needle = annotation.selectedText.trim()
     if (!needle) continue
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
@@ -68,6 +72,10 @@ async function updateCode() {
     return
   }
   const request = ++codeRequest
+  if (codeFolded.value || !canHighlightCode(props.region.textContent)) {
+    highlighted.value = props.region.html
+    return
+  }
   const { highlightCode } = await import('../highlight')
   const html = await highlightCode(props.region.textContent, String(props.region.metadata?.language ?? 'text'), props.themeMode)
   if (request === codeRequest) highlighted.value = html
@@ -89,13 +97,21 @@ function observeCode() {
   if (regionRoot.value) codeVisibilityObserver.observe(regionRoot.value)
 }
 onMounted(observeCode)
-watch(() => [props.region, props.themeMode], () => {
+watch(() => props.region.id, () => {
+  codeFolded.value = props.region.type === 'code' && isLongCodeBlock(props.region.textContent)
+})
+watch(() => [props.region, props.themeMode, codeFolded.value], () => {
   if (props.region.type !== 'code') {
     highlighted.value = props.region.html
     return
   }
   if (codeVisible.value) void updateCode()
 })
+function toggleCodeFold() {
+  codeFolded.value = !codeFolded.value
+  selectedCodeText.value = ''
+  activeCodeLine.value = ''
+}
 onUnmounted(() => {
   if (copyTimer) window.clearTimeout(copyTimer)
   codeVisibilityObserver?.disconnect()
@@ -113,8 +129,7 @@ async function copyCode() {
   }
 }
 function selectCodeLine(event: MouseEvent) {
-  const line = (event.target as HTMLElement).closest('.line')
-  if (line) activeCodeLine.value = line.textContent?.trimEnd() ?? ''
+  activeCodeLine.value = codeLineAtPoint(event)
 }
 function captureCodeSelection(event: MouseEvent) {
   const body = event.currentTarget as HTMLElement
@@ -137,8 +152,9 @@ async function copyCodeText(text: string) {
 function copySelectedCode() { void copyCodeText(selectedCodeText.value) }
 function copyActiveCodeLine() { void copyCodeText(activeCodeLine.value) }
 async function copyMathMl() {
-  const mathMl = renderMathMl(props.region.textContent, true)
   try {
+    const { renderMathMl } = await import('../markdown/mathRenderer')
+    const mathMl = renderMathMl(props.region.textContent, true)
     if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
       await navigator.clipboard.write([new ClipboardItem({
         'text/html': new Blob([mathMl], { type: 'text/html' }),
@@ -176,16 +192,26 @@ function handleContentClick(event: MouseEvent) {
   }
   if (props.region.type === 'table' || target.closest('img, button, summary, details')) event.stopPropagation()
 }
+
+function openInlineImage(image: HTMLImageElement) {
+  emit('openViewer', {
+    ...props.region,
+    type: 'image',
+    textContent: image.alt,
+    asciiTree: undefined,
+    metadata: { url: image.currentSrc || image.getAttribute('src') },
+  })
+}
 </script>
 
 <template>
-  <article ref="regionRoot" :data-region-id="region.id" class="region-block" :class="[`region-${region.type}`, focusDistanceClass, { focused, active, 'long-heading': longHeading }]" tabindex="0" @click="emit('focus')" @keydown.enter.self.prevent="emit('focus')" @keydown.space.self.prevent="emit('focus')">
+  <article ref="regionRoot" :data-region-id="region.id" class="region-block" :class="[`region-${region.type}`, focusDistanceClass, { focused, active, 'long-heading': longHeading, 'region-note-label': region.metadata?.noteLabel }]" tabindex="0" @click="emit('focus')" @keydown.enter.self.prevent="emit('focus')" @keydown.space.self.prevent="emit('focus')">
       <div v-if="region.type === 'mermaid'" class="region-content" @click.stop="emit('openViewer')">
       <MermaidBlock :code="String(region.metadata?.code ?? region.textContent)" :theme-key="themeKey" />
       <button class="inline-view-action region-copy-image" type="button" @click.stop="emit('copy-image')">复制为图片</button>
     </div>
     <div v-else-if="region.type === 'image'" class="region-content image-region" @click.stop="emit('openViewer')">
-      <MarkdownContent :html="highlighted" />
+      <MarkdownContent :html="highlighted" preview-images @open-image="emit('openViewer')" />
     </div>
     <div v-else-if="region.type === 'video'" class="region-content video-region" @click.stop v-html="renderedHtml" />
     <div v-else-if="comparisonLayout" class="region-content">
@@ -196,7 +222,7 @@ function handleContentClick(event: MouseEvent) {
       </component>
     </div>
       <div v-else-if="region.type === 'code' && asciiTree" class="region-content auto-tree-region" @click.stop>
-      <TreeDiagram :node="asciiTree" root directory @open-link="emit('open-link', $event)" />
+      <TreeDiagram :node="asciiTree" root directory :copy-text="region.textContent" :expand-request="treeExpansionRequest" @open-link="emit('open-link', $event)" />
     </div>
     <div v-else-if="region.type === 'code' && asciiDiagramCode" class="region-content auto-diagram-region" @click.stop="emit('openViewer')">
       <MermaidBlock :code="asciiDiagramCode" :theme-key="themeKey" native-labels />
@@ -204,30 +230,31 @@ function handleContentClick(event: MouseEvent) {
       <div v-else class="region-content" @click="handleContentClick">
       <div v-if="region.type === 'code'" class="code-frame" :class="{ 'is-diagram': isDiagramLike }" :data-language="isDiagramLike ? 'diagram' : codeLanguage">
         <div class="code-toolbar" @click.stop>
-          <span class="code-language"><AppIcon name="code" :size="14" :stroke-width="2" /><b>{{ codeLanguage }}</b><small>{{ codeLineCount }} 行</small></span>
+          <span class="code-language"><AppIcon name="code" :size="14" /><b>{{ codeLanguage }}</b><small>{{ codeLineCount }} 行</small></span>
           <span class="code-toolbar-actions">
-            <button class="code-view" type="button" @click.stop="emit('openViewer')"><AppIcon name="external" :size="14" :stroke-width="2" />独立查看</button>
-            <button class="code-copy" type="button" @click="copyCode"><AppIcon :name="copied ? 'check' : 'copy'" :size="14" :stroke-width="2" />{{ copied ? '已复制' : '复制全部' }}</button>
+            <CodeFoldButton :expanded="!codeFolded" @toggle="toggleCodeFold" />
+            <button class="code-view" type="button" @click.stop="emit('openViewer')"><AppIcon name="external" :size="14" />独立查看</button>
+            <button class="code-copy" type="button" @click="copyCode"><AppIcon :name="copied ? 'check' : 'copy'" :size="14" />{{ copied ? '已复制' : '复制全部' }}</button>
             <button class="code-copy" type="button" :disabled="!activeCodeLine" @click="copyActiveCodeLine">复制当前行</button>
             <button class="code-copy" type="button" :disabled="!selectedCodeText" @click="copySelectedCode">复制选中</button>
             <button class="code-copy code-wrap-toggle" type="button" :class="{ active: wrapped }" @click="wrapped = !wrapped">{{ wrapped ? '横向滚动' : '软换行' }}</button>
           </span>
         </div>
-        <div class="code-body" :class="{ 'is-wrapped': wrapped }" @click.stop="selectCodeLine" @mouseup.stop="captureCodeSelection" v-html="highlighted" />
+        <div v-if="!codeFolded" class="code-body" :class="{ 'is-wrapped': wrapped }" @click.stop="selectCodeLine" @mouseup.stop="captureCodeSelection" v-html="highlighted" />
       </div>
       <div v-else-if="region.type === 'table'" class="table-region">
         <div class="table-region-toolbar">
-          <span><AppIcon name="table" :size="15" :stroke-width="2" /> 数据表</span>
-          <button class="code-view" type="button" @click.stop="emit('openViewer')"><AppIcon name="external" :size="14" :stroke-width="2" />独立查看</button>
+          <span><AppIcon name="table" :size="15" /> 数据表</span>
+          <button class="code-view" type="button" @click.stop="emit('openViewer')"><AppIcon name="external" :size="14" />独立查看</button>
         </div>
-        <div v-html="renderedHtml" />
+        <MarkdownContent :html="renderedHtml" preview-images @open-image="openInlineImage" />
       </div>
-      <MarkdownContent v-else :html="renderedHtml" />
+      <MarkdownContent v-else :html="renderedHtml" :ai-previews="aiPreviews" preview-images @open-image="openInlineImage" @search-term="emit('search-term', $event)" />
       <div v-if="region.type === 'math'" class="math-copy-actions">
         <button class="inline-view-action" type="button" title="复制标准 MathML" @click.stop="copyMathMl">{{ copied ? '已复制 MathML' : '复制 MathML' }}</button>
         <button class="inline-view-action" type="button" @click.stop="emit('copy-image')">复制为图片</button>
       </div>
     </div>
-    <IconButton v-if="region.type === 'image'" class="region-more image-region-more" icon="expand" size="sm" label="放大查看原图" @click.stop="emit('openViewer')" />
+    <ReaderInk v-if="regionAnnotations.some(a => a.ink)" :items="regionAnnotations" :dark="themeMode === 'dark'" />
   </article>
 </template>

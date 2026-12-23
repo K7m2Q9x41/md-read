@@ -18,7 +18,7 @@ function termsFor(value: string) {
   const chineseTerms = chineseRuns.flatMap((run) => run.length <= 2
     ? [run]
     : Array.from({ length: run.length - 1 }, (_, index) => run.slice(index, index + 2)))
-  return [...words, ...chineseTerms].filter((term) => term.length > 1 && !STOP_TERMS.has(term))
+  return [...words, ...chineseTerms.filter((term) => term.length > 1)].filter((term) => !STOP_TERMS.has(term))
 }
 
 function queryTermsFor(query: string) {
@@ -82,11 +82,17 @@ function indexFor(document: ReaderDocument) {
   return created
 }
 
-function sampledRegionIndexes(document: ReaderDocument, limit: number) {
+function sampledRegionIndexes(document: ReaderDocument, limit: number, includeHeadings = true) {
   const meaningful = document.regions.flatMap((region, index) =>
-    region.textContent.trim() && !['thematic-break', 'image', 'video'].includes(region.type) ? [index] : [])
+    region.textContent.trim() && (includeHeadings || region.type !== 'heading') && !['thematic-break', 'image', 'video'].includes(region.type) ? [index] : [])
   if (meaningful.length <= limit) return meaningful
   return Array.from({ length: limit }, (_, index) => meaningful[Math.round(index * (meaningful.length - 1) / Math.max(1, limit - 1))])
+}
+
+export function knowledgeOverviewMatches(document: ReaderDocument, limit = 8): KnowledgeSearchMatch[] {
+  const body = sampledRegionIndexes(document, limit, false)
+  return (body.length ? body : sampledRegionIndexes(document, limit))
+    .map(index => knowledgeEvidence(document, document.regions[index], '', 1))
 }
 
 function excerpt(text: string, query: string, terms: string[], limit = 1200) {

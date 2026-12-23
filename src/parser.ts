@@ -1,9 +1,10 @@
+import { parseInWorker } from './markdown/parseWorker'
 import type { HeadingItem, ReaderDocument, ReaderRegion, ReaderRegionType } from './types'
-import { blockHtmlWithSourceIndent, renderFootnotes, renderVideoNode } from './markdown/render'
+import { blockHtmlWithSourceIndent, renderFootnotes, renderVideoNode, withWechatSearchTerms } from './markdown/render'
 import { createRenderContext, nodeText, renderMath, resolveMarkdownReferences, type MarkdownUrlResolver, type MdastNode } from './markdown/shared'
-import { formatPastedText, isLikelyProseBlock, normalizeMixedOrderedListSource } from './pasteMarkdown'
-import { asciiTreeToTree, isAsciiTreeBody } from './asciiDiagram'
-import { attachImageCaptions, isTimestampedParagraph, markdownProcessor as processor, normalizeArticleStrong, normalizeLatexDelimiters, normalizeMixedOrderedLists, promoteStandaloneImageLinks, promoteTimestampedParagraphs, removeEmptyListItems, restoreClipboardCodeCards, restoreSplitStepsLists } from './markdown/fragment'
+import { formatPastedText, isLikelyProseBlock, normalizeMixedOrderedListSource } from './pasteText'
+import { asciiTreeToTree, isAsciiTreeBody, type AsciiTreeNode } from './asciiDiagram'
+import { restoreWechatLinks, attachImageCaptions, isTimestampedParagraph, markdownProcessor as processor, normalizeArticleStrong, normalizeLatexDelimiters, normalizeMixedOrderedLists, promoteStandaloneImageLinks, promoteTimestampedParagraphs, removeEmptyListItems, restoreClipboardCodeCards, restoreSplitStepsLists } from './markdown/fragment'
 
 export type { MarkdownUrlResolver } from './markdown/shared'
 export { makeImplicitMarkdownHeadingsExplicit, renderMarkdownFragment } from './markdown/fragment'
@@ -19,7 +20,7 @@ export function hashText(value: string): string {
 
 function mermaidCode(node: MdastNode): string | null {
   if (node.type !== 'code') return null
-  if (node.lang?.trim().toLowerCase() === 'mermaid') return node.value ?? ''
+  if (/^(?:mermaid|mmd)$/i.test(node.lang?.trim() ?? '')) return node.value ?? ''
   const value = (node.value ?? '').trim()
   const match = value.match(/^(?:`{3}|~~~)\s*mermaid[^\r\n]*\r?\n([\s\S]*?)\r?\n(?:`{3}|~~~)$/i)
   return match?.[1] ?? null
@@ -60,13 +61,40 @@ function regionType(node: MdastNode): ReaderRegionType {
   return node.type as ReaderRegionType
 }
 
-function codeTree(node: MdastNode) {
+function codeTree(node: MdastNode, sourceLines?: Map<AsciiTreeNode, number>) {
   return node.type === 'code' && /^(?:plain|plaintext|text|txt|markdown|md)?$/i.test(node.lang?.trim() ?? '')
-    ? asciiTreeToTree(node.value ?? '')
+    ? asciiTreeToTree(node.value ?? '', sourceLines)
     : null
 }
 
+export type DirectoryTreeLocation = {
+  startLine: number
+  endLine: number
+  bodyLine: number
+  root: AsciiTreeNode
+  sourceLines: ReadonlyMap<AsciiTreeNode, number>
+}
+
+const directoryTreeMarker = /(?:[├└]─{2}|[+\\]--)/
+
+export function editorDirectoryTrees(source: string): DirectoryTreeLocation[] {
+  if (!directoryTreeMarker.test(source)) return []
+  // Reader normalization can shift lines. Locate nodes in the original draft.
+  const markdown = processor.parse(source) as unknown as MdastNode
+  restorePlainTrees(markdown, source)
+  return (markdown.children ?? []).flatMap(node => {
+    const { start, end } = node.position ?? {}
+    if (!start?.line || !end?.line) return []
+    const sourceLines = new Map<AsciiTreeNode, number>()
+    const root = codeTree(node, sourceLines)
+    if (!root) return []
+    const fenced = /^(?:`{3,}|~{3,})/.test(source.slice(start.offset, end.offset))
+    return [{ startLine: start.line, endLine: end.line, bodyLine: start.line + Number(fenced), root, sourceLines }]
+  })
+}
+
 function restorePlainTrees(tree: MdastNode, source: string) {
+  if (!directoryTreeMarker.test(source)) return
   const children = tree.children ?? []
   const restored: MdastNode[] = []
   const treeBody = (node: MdastNode) => {
@@ -195,7 +223,7 @@ function expandProseCodeBlock(node: MdastNode, source: string): MdastNode[] {
   const value = formatPastedText(node.value ?? '')
   const innerTree = processor.parse(value) as unknown as MdastNode
   resolveMarkdownReferences(innerTree)
-  normalizeArticleStrong(innerTree)
+  normalizeArticleStrong(innerTree, value)
   const nodeStart = node.position?.start?.offset ?? 0
   const nodeEnd = node.position?.end?.offset ?? nodeStart
   const valueOffset = source.slice(nodeStart, nodeEnd).indexOf(value)
@@ -204,9 +232,24 @@ function expandProseCodeBlock(node: MdastNode, source: string): MdastNode[] {
   return innerNodes.length ? innerNodes : [{ type: 'paragraph', children: [{ type: 'text', value }], position: node.position }]
 }
 
-export function parseMarkdown(path: string, source: string, resolveUrl: MarkdownUrlResolver = (url) => url): ReaderDocument {
-  const normalizedSource = normalizeMixedOrderedListSource(normalizeLatexDelimiters(source)).source
-  const tree = processor.parse(normalizedSource) as unknown as MdastNode
+function normalizeSource(source: string) {
+  return normalizeMixedOrderedListSource(normalizeLatexDelimiters(source)).source
+}
+
+export function parseMarkdown(path: string, source: string, resolveUrl: MarkdownUrlResolver = (url) => url, { renderHtml = true } = {}): ReaderDocument {
+  const normalized = normalizeSource(source)
+  return renderDocument(path, source, resolveUrl, renderHtml, normalized, processor.parse(normalized) as unknown as MdastNode)
+}
+
+export async function parseMarkdownAsync(path: string, source: string, resolveUrl: MarkdownUrlResolver = url => url, renderHtml = true, signal?: AbortSignal) {
+  const normalized = normalizeSource(source)
+  const tree = await parseInWorker(normalized, signal)
+  signal?.throwIfAborted()
+  return renderDocument(path, source, resolveUrl, renderHtml, normalized, tree ?? processor.parse(normalized) as unknown as MdastNode)
+}
+
+function renderDocument(path: string, source: string, resolveUrl: MarkdownUrlResolver, renderHtml: boolean, normalizedSource: string, tree: MdastNode): ReaderDocument {
+  restoreWechatLinks(tree, normalizedSource)
   restorePlainTrees(tree, normalizedSource)
   resolveMarkdownReferences(tree)
   promoteStandaloneImageLinks(tree)
@@ -217,18 +260,23 @@ export function parseMarkdown(path: string, source: string, resolveUrl: Markdown
   restoreTimestampedListHeadings(tree)
   removeEmptyListItems(tree)
   restoreSplitStepsLists(tree, normalizedSource)
-  normalizeArticleStrong(tree)
+  normalizeArticleStrong(tree, normalizedSource)
   restoreClipboardCodeCards(tree, normalizedSource)
   const documentId = `doc_${hashText(path)}`
   const regions: ReaderRegion[] = []
   const headings: HeadingItem[] = []
+  const sourceLineBreaks = source.matchAll(/\r\n?|\n/g)
+  let normalizedLineEnd = normalizedSource.indexOf('\n')
+  let sourceLineStart = 0
   let documentTitle = ''
   const children = tree.children ?? []
-  const footnotes = new Map(children.filter((node) => node.type === 'footnoteDefinition' && (node.identifier ?? node.label)).map((node) => [node.identifier ?? node.label ?? '', node]))
-  const renderHeadings = children.filter((node) => node.type === 'heading').map((node, index) => ({ id: `moyue-heading-${index + 1}`, text: nodeText(node), depth: node.depth ?? 1 }))
-  const context = createRenderContext(footnotes, renderHeadings)
+  const hasWechatMedia = renderHtml && children.some(node => /^https?:\/\/(?:wx\.qlogo\.cn|mmbiz[\w.-]*\.qpic\.cn)\//i.test(imageNode(node)?.url ?? ''))
+  const context = renderHtml ? createRenderContext(
+    new Map(children.filter((node) => node.type === 'footnoteDefinition' && (node.identifier ?? node.label)).map((node) => [node.identifier ?? node.label ?? '', node])),
+    children.filter((node) => node.type === 'heading').map((node, index) => ({ id: `moyue-heading-${index + 1}`, text: nodeText(node), depth: node.depth ?? 1 })),
+  ) : undefined
 
-  children.flatMap((node) => expandProseCodeBlock(node, source)).forEach((node) => {
+  children.flatMap((node) => expandProseCodeBlock(node, normalizedSource)).forEach((node) => {
     if (node.type === 'yaml' || node.type === 'toml' || node.type === 'footnoteDefinition') return
     const type = regionType(node)
     const diagramCode = type === 'mermaid' ? mermaidCode(node) ?? '' : null
@@ -244,24 +292,36 @@ export function parseMarkdown(path: string, source: string, resolveUrl: Markdown
     if (type === 'table') metadata.tableRows = (node.children ?? []).map(row => (row.children ?? []).map(nodeText).join(' | '))
     if (type === 'image') metadata.url = resolveUrl(imageNode(node)?.url ?? '')
     if (type === 'video') metadata.url = resolveUrl(videoNode(node)?.url ?? '')
-    const html = type === 'video'
+    if (type === 'paragraph' && textContent.length <= 32 && /^[^\r\n]+[:：]$/.test(textContent)) {
+      const [label, punctuation, ...rest] = node.children ?? []
+      if (label?.type === 'strong' && !rest.length
+        && (!punctuation || (punctuation.type === 'text' && /^\s*[:：]$/.test(punctuation.value ?? '')))) {
+        metadata.noteLabel = true
+      }
+    }
+    const html = !context ? '' : type === 'video'
       ? renderVideoNode(videoNode(node) ?? { type: 'link', url: String(metadata.url ?? ''), title: null, children: [] }, resolveUrl, textContent || '视频')
       : mathCode !== null ? `<div class="math-block">${renderMath(mathCode, true)}</div>`
-      : blockHtmlWithSourceIndent(node, normalizedSource, resolveUrl, context)
+      : blockHtmlWithSourceIndent(hasWechatMedia ? withWechatSearchTerms(node, normalizedSource) : node, normalizedSource, resolveUrl, context)
     const region: ReaderRegion = {
       id, documentId, type, index: regions.length, textContent, sourceStart: start, sourceEnd: end,
       html, metadata, asciiTree: type === 'code' ? codeTree(node) ?? undefined : undefined
     }
     regions.push(region)
-    if (type === 'heading') {
-      if (!documentTitle) documentTitle = textContent
-      headings.push({ id: `heading_${hashText(`${id}:${textContent}`)}`, text: textContent, depth: node.depth ?? 1, regionId: id })
-    } else if (node.children?.length === 1 && node.children[0]?.type === 'strong' && isTimestampedParagraph(node)) {
-      headings.push({ id: `heading_${hashText(`${id}:${textContent}`)}`, text: textContent, depth: 2, regionId: id })
+    if (type === 'heading' && !documentTitle) documentTitle = textContent
+    const depth = type === 'heading' ? node.depth ?? 1
+      : node.children?.length === 1 && node.children[0]?.type === 'strong' && isTimestampedParagraph(node) ? 2 : null
+    if (depth === null) return
+    // Normalization changes character offsets but preserves the order of source lines.
+    while (normalizedLineEnd >= 0 && normalizedLineEnd < start) {
+      const lineBreak = sourceLineBreaks.next().value
+      if (lineBreak) sourceLineStart = lineBreak.index + lineBreak[0].length
+      normalizedLineEnd = normalizedSource.indexOf('\n', normalizedLineEnd + 1)
     }
+    headings.push({ id: `heading_${hashText(`${id}:${textContent}`)}`, text: textContent, depth, regionId: id, sourceLineStart })
   })
 
-  const footnotesHtml = renderFootnotes(context, resolveUrl)
+  const footnotesHtml = context && renderFootnotes(context, resolveUrl)
   if (footnotesHtml) {
     const id = `reg_${hashText(`${path}:footnotes:${source.length}`)}`
     regions.push({ id, documentId, type: 'footnotes', index: regions.length, textContent: '脚注', sourceStart: source.length, sourceEnd: source.length, html: footnotesHtml, metadata: {} })

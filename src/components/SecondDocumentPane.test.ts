@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createApp, h, KeepAlive, nextTick, reactive } from 'vue'
+import { createApp, h, KeepAlive, nextTick, reactive, shallowRef } from 'vue'
 import { parseMarkdown } from '../parser'
 import SecondDocumentPane from './SecondDocumentPane.vue'
 
@@ -11,49 +11,67 @@ vi.mock('./RegionBlock.vue', () => ({
 let unmount = () => {}
 afterEach(() => { unmount(); document.body.innerHTML = '' })
 
-async function chooseDocument(host: HTMLElement, label: string) {
-  const trigger = host.querySelector<HTMLElement>('.second-document-doc-select.arco-select-view-single')
-  expect(trigger).not.toBeNull()
-  trigger!.click()
-  await nextTick()
-  await nextTick()
-  const option = [...document.querySelectorAll<HTMLElement>('.arco-select-option')].find(item => item.textContent?.trim() === label || item.textContent?.includes(label))
-  expect(option).not.toBeUndefined()
-  option!.click()
-  await nextTick()
-}
-
 describe('second document pane', () => {
   it('navigates only the right outline, tracks its position, and updates when switching documents', async () => {
-    const documents = [parseMarkdown('left.md', '# Left'), parseMarkdown('right.md', '# Right\n\n## Part\n\n### Deep'), parseMarkdown('plain.md', 'No headings')]
+    const documents = [parseMarkdown('left.md', '# Left'), parseMarkdown('right.md', '# Right\n\n## Part\n\n### Deep\n\n#### Detail'), parseMarkdown('plain.md', 'No headings')]
     const state = reactive({ documents, currentDocumentId: documents[0].id, themeKey: 'paper-white' })
     const host = document.createElement('div')
     document.body.append(host)
-    const app = createApp({ render: () => h(SecondDocumentPane, state) })
+    const pane = shallowRef<InstanceType<typeof SecondDocumentPane>>()
+    const app = createApp({ render: () => h(SecondDocumentPane, { ...state, ref: pane }) })
     app.mount(host)
     unmount = () => app.unmount()
-    const buttons = host.querySelectorAll<HTMLButtonElement>('nav[aria-label="对照文档大纲"] button')
-    expect([...buttons].map(button => button.textContent)).toEqual(['Right', 'Part', 'Deep'])
-    expect(buttons[1].style.paddingInlineStart).toBe('24px')
+    const toggle = host.querySelector<HTMLButtonElement>('.second-document-outline-toggle')!
+    const outline = document.getElementById(toggle.getAttribute('aria-controls')!)!
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(outline.style.display).toBe('none')
+    toggle.click()
+    await nextTick()
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(outline.style.display).not.toBe('none')
+    const buttons = host.querySelectorAll<HTMLButtonElement>('nav[aria-label="对照文档大纲"] button:not([aria-expanded])')
+    expect([...buttons].map(button => button.textContent)).toEqual(['Right', 'Part', 'Deep', 'Detail'])
     const regions = host.querySelectorAll<HTMLElement>('.reader-viewport [data-region-id]')
-    const scrollIntoView = vi.fn()
-    regions[2].scrollIntoView = scrollIntoView
+    const viewport = host.querySelector<HTMLElement>('.reader-viewport')!
+    viewport.style.scrollPaddingTop = '34px'
+    Object.defineProperties(viewport, { clientHeight: { value: 600 }, scrollHeight: { value: 2000 } })
+    viewport.getBoundingClientRect = () => new DOMRect(0, 100, 800, 600)
+    regions.forEach((region, index) => {
+      region.getBoundingClientRect = () => new DOMRect(0, 100 + [100, 350, 900, 932][index] - viewport.scrollTop, 800, 40)
+    })
+    const scroll = vi.spyOn(viewport, 'scrollTo').mockImplementation((options?: ScrollToOptions | number) => {
+      if (typeof options === 'object') viewport.scrollTop = options.top ?? 0
+    })
     const leftRegion = document.createElement('article')
     leftRegion.dataset.regionId = regions[2].dataset.regionId
     leftRegion.scrollIntoView = vi.fn()
     host.prepend(leftRegion)
     buttons[2].click()
     await nextTick()
-    expect(scrollIntoView).toHaveBeenCalledOnce()
+    expect(scroll).toHaveBeenCalledWith({ top: 884, behavior: 'instant' })
+    expect(regions[2].getBoundingClientRect().top - viewport.getBoundingClientRect().top).toBe(16)
     expect(leftRegion.scrollIntoView).not.toHaveBeenCalled()
     expect(buttons[2].getAttribute('aria-current')).toBe('location')
-    regions.forEach((region, index) => { region.getBoundingClientRect = () => ({ top: [-200, 54, 500][index] } as DOMRect) })
-    const viewport = host.querySelector<HTMLElement>('.reader-viewport')!
-    viewport.style.scrollPaddingTop = '34px'
+    expect(buttons[1].closest<HTMLElement>('.outline-row')?.style.getPropertyValue('--outline-level')).toBe('1')
+    viewport.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(buttons[2].getAttribute('aria-current')).toBe('location')
+    viewport.scrollTop = 296
     viewport.dispatchEvent(new Event('scroll'))
     await nextTick()
     expect(buttons[1].getAttribute('aria-current')).toBe('location')
-    await chooseDocument(host, 'plain')
+    toggle.click()
+    await nextTick()
+    expect(outline.style.display).toBe('none')
+    expect(host.querySelector('.reader-viewport')).toBe(viewport)
+    toggle.click()
+    await nextTick()
+    expect(buttons[1].getAttribute('aria-current')).toBe('location')
+    outline.querySelector<HTMLButtonElement>('button[aria-label="折叠 Part"]')!.click()
+    await nextTick()
+    expect(outline.textContent).not.toContain('Deep')
+    expect(await pane.value!.select(documents[2].id)).toBe(true)
+    await nextTick()
     expect(host.querySelector('nav[aria-label="对照文档大纲"]')).toBeNull()
     expect(host.textContent).toContain('这篇文档还没有标题。')
   })
@@ -61,23 +79,18 @@ describe('second document pane', () => {
   it('renders a different document, switches it, and falls back when tabs change', async () => {
     const documents = ['First', 'Second', 'Third'].map(name => parseMarkdown(name === 'Second' ? 'Second [00 07](https b.quark.md' : `${name}.md`, `# ${name}\n\n${name} content`))
     const state = reactive({ documents, currentDocumentId: documents[0].id, themeKey: 'paper-white' })
-    const onClose = vi.fn()
+    const pane = shallowRef<InstanceType<typeof SecondDocumentPane>>()
     const host = document.createElement('div')
     document.body.append(host)
-    const app = createApp({ render: () => h(SecondDocumentPane, { ...state, onClose }) })
+    const app = createApp({ render: () => h(SecondDocumentPane, { ...state, ref: pane }) })
     app.mount(host)
     unmount = () => app.unmount()
 
     expect(host.textContent).toContain('Second content')
-    await nextTick()
-    const select = host.querySelector<HTMLElement>('.second-document-doc-select.arco-select-view-single')!
-    expect(host.querySelector('.second-document-doc-select .arco-select-view-value')?.textContent?.trim()).toBe('Second')
-    expect(host.querySelector<HTMLElement>('.second-document-select')?.title).toBe(documents[1].path)
-    select.click()
-    await nextTick()
-    expect([...document.querySelectorAll('.arco-select-option')].map(option => option.textContent?.trim())).toEqual(['Second', 'Third'])
-    document.querySelector<HTMLElement>('.arco-select-option:last-child')!.click()
-    await nextTick()
+    const toolbar = host.querySelector('.second-document-toolbar')!
+    expect([...toolbar.querySelectorAll('button')].map(button => button.textContent)).toEqual(['大纲', '编辑', '阅读工具'])
+    expect(toolbar.querySelector('[role="combobox"]')).toBeNull()
+    expect(await pane.value!.select(documents[2].id)).toBe(true)
     expect(host.textContent).toContain('Third content')
     expect(host.textContent).not.toContain('Second content')
 
@@ -87,8 +100,6 @@ describe('second document pane', () => {
     state.documents = [documents[2], documents[1]]
     await nextTick()
     expect(host.textContent).toContain('Second content')
-    host.querySelector<HTMLButtonElement>('[aria-label="退出对照阅读"]')!.click()
-    expect(onClose).toHaveBeenCalledOnce()
     state.documents = [documents[2]]
     await nextTick()
     expect(host.querySelector('section')).toBeNull()
@@ -100,17 +111,18 @@ describe('second document pane', () => {
     const onActivate = vi.fn()
     const onOpenLink = vi.fn()
     const onKeydown = vi.fn()
+    const pane = shallowRef<InstanceType<typeof SecondDocumentPane>>()
     const host = document.createElement('div')
     document.body.append(host)
     host.addEventListener('keydown', onKeydown)
-    const app = createApp({ render: () => h(SecondDocumentPane, { ...state, onActivate, onOpenLink }) })
+    const app = createApp({ render: () => h(SecondDocumentPane, { ...state, ref: pane, onActivate, onOpenLink }) })
     app.mount(host)
     unmount = () => app.unmount()
     host.querySelector<HTMLElement>('.reader-viewport')!.scrollTop = 240
-    await chooseDocument(host, 'Third')
+    await pane.value!.select(documents[2].id)
     await nextTick()
     expect(host.querySelector<HTMLElement>('.reader-viewport')!.scrollTop).toBe(0)
-    await chooseDocument(host, 'Second')
+    await pane.value!.select(documents[1].id)
     await nextTick()
     expect(host.querySelector<HTMLElement>('.reader-viewport')!.scrollTop).toBe(240)
 

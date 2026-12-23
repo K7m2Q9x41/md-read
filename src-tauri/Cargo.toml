@@ -2,12 +2,16 @@
 name = "moyue-reader"
 version = "0.1.0"
 description = "Moyue desktop Markdown reader"
-authors = ["Moyue"]
+authors = ["K7m2Q9x41"]
 edition = "2021"
 
 [lib]
 name = "moyue_reader_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
+
+# Avoid failed incremental-cache hard links on Windows development machines.
+[profile.dev.package.moyue-reader]
+incremental = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -15,23 +19,31 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset", "unstable"] }
 tauri-plugin-dialog = "2"
-tauri-plugin-fs = "2"
+tauri-plugin-fs = { version = "2", features = ["watch"] }
 tauri-plugin-sql = { version = "2", features = ["sqlite"] }
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sqlx = { version = "0.8", default-features = false, features = ["sqlite"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 arboard = "3.6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3"
+time = { version = "0.3", features = ["formatting"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
 objc2-app-kit = "0.3.2"
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKFrameInfo", "WKSecurityOrigin", "WKUIDelegate"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "0.6"
 rfd = { version = "0.16", default-features = false }
-windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

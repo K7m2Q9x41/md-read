@@ -14,6 +14,7 @@ import {
 } from './shared'
 
 function sanitizeRawHtml(value: string, resolveUrl: MarkdownUrlResolver) {
+  if (/^<br\s*\/?>$/i.test(value)) return '<br />'
   if (typeof window === 'undefined') return escapeHtml(value)
   if (/^<img\s[^<>]*>\s*$/i.test(value)) {
     const image = new DOMParser().parseFromString(value, 'text/html').querySelector('img')
@@ -70,6 +71,10 @@ function inlineHtml(node: MdastNode, preserveSoftBreaks = false, resolveUrl: Mar
     case 'text': return extendedTextHtml(node.value ?? '').replace(preserveSoftBreaks ? /\r?\n/g : /$^/g, '<br />')
     case 'emphasis': return `<em>${children()}</em>`
     case 'strong': return `<strong>${children()}</strong>`
+    case 'wechatSearchTerm': {
+      const term = escapeHtml(node.value ?? '')
+      return `<button type="button" class="wechat-search-term" aria-label="选择 AI 搜索 ${term}">${term}</button>`
+    }
     case 'stepLabel': return `<strong class="step-label">${children()}</strong>`
     case 'delete': return `<del>${children()}</del>`
     case 'inlineCode': return `<code>${escapeHtml(node.value ?? '')}</code>`
@@ -259,6 +264,7 @@ function blockHtml(node: MdastNode, resolveUrl: MarkdownUrlResolver = (url) => u
     case 'thematicBreak': return '<hr />'
     case 'table': {
       const rows = node.children ?? []
+      const columnCount = rows.reduce((count, row) => Math.max(count, row.children?.length ?? 0), 0)
       const renderRow = (row: MdastNode, cellTag: 'th' | 'td') => {
         const cells = (row.children ?? []).map((cell, index) => {
           const alignment = node.align?.[index]
@@ -270,7 +276,7 @@ function blockHtml(node: MdastNode, resolveUrl: MarkdownUrlResolver = (url) => u
         return `<tr>${cells.join('')}</tr>`
       }
       const [header, ...body] = rows
-      return `<div class="table-scroll"><table>${header ? `<thead>${renderRow(header, 'th')}</thead>` : ''}${body.length ? `<tbody>${body.map((row) => renderRow(row, 'td')).join('')}</tbody>` : ''}</table></div>`
+      return `<div class="table-scroll" data-table-columns="${columnCount}"><table>${header ? `<thead>${renderRow(header, 'th')}</thead>` : ''}${body.length ? `<tbody>${body.map((row) => renderRow(row, 'td')).join('')}</tbody>` : ''}</table></div>`
     }
     case 'html': return sanitizeRawHtml(node.value ?? '', resolveUrl)
     case 'footnoteDefinition': return ''
@@ -313,6 +319,27 @@ function sourceIndentedHtml(html: string, source: string, node: MdastNode): stri
 
 export function blockHtmlWithSourceIndent(node: MdastNode, source: string, resolveUrl: MarkdownUrlResolver = (url) => url, context = createRenderContext()): string {
   return blockHtml(node, resolveUrl, context, source)
+}
+
+export function withWechatSearchTerms(node: MdastNode, source: string): MdastNode {
+  if (node.type !== 'paragraph' || !node.children) return node
+  const children = node.children.flatMap((child) => {
+    if (child.type !== 'text' || !child.value || !child.position) return [child]
+    const raw = source.slice(child.position.start?.offset, child.position.end?.offset)
+    if (raw.includes('\\*')) return [child]
+    const parts: MdastNode[] = []
+    let cursor = 0
+    // Older WeChat exports leave a trailing ** after English search terms.
+    for (const match of child.value.matchAll(/(?<![\w*])([A-Za-z][\w.+#-]*(?: [A-Za-z0-9][\w.+#-]*){0,3})\*\*(?=$|[\s，。、；：！？）】,.!?;:)])/g)) {
+      if (cursor < match.index) parts.push({ type: 'text', value: child.value.slice(cursor, match.index) })
+      parts.push({ type: 'wechatSearchTerm', value: match[1] })
+      cursor = match.index + match[0].length
+    }
+    if (!parts.length) return [child]
+    if (cursor < child.value.length) parts.push({ type: 'text', value: child.value.slice(cursor) })
+    return parts
+  })
+  return { ...node, children }
 }
 
 export function renderFootnotes(context: RenderContext, resolveUrl: MarkdownUrlResolver): string {

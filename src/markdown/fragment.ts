@@ -1,20 +1,57 @@
-import { unified } from 'unified'
-import remarkFrontmatter from 'remark-frontmatter'
-import remarkGfm from 'remark-gfm'
-import remarkMath from 'remark-math'
-import remarkParse from 'remark-parse'
 import { parseComparisonLayout, renderComparisonLayout } from '../comparisonLayout'
+import { markdownProcessor } from './processor'
 import { blockHtmlWithSourceIndent, renderFootnotes } from './render'
 import { createRenderContext, nodeText, resolveMarkdownReferences, type MarkdownUrlResolver, type MdastNode } from './shared'
-import { clipboardCodeCardLanguage, clipboardStepsMarkdown, isClipboardImageLink, normalizeMixedOrderedListSource, readClipboardStep } from '../pasteMarkdown'
+import { clipboardCodeCardLanguage, clipboardStepsMarkdown, isClipboardImageLink, normalizeMixedOrderedListSource, readClipboardStep } from '../pasteText'
 
-export const markdownProcessor = unified()
-  .use(remarkParse)
-  .use(remarkGfm, { singleTilde: false })
-  .use(remarkFrontmatter, ['yaml', 'toml'])
-  .use(remarkMath)
+export { markdownProcessor } from './processor'
+
+export function restoreWechatLinks(tree: MdastNode, source: string) {
+  if (!source.includes('mp.weixin.qq.com/s?__')) return
+  const blocks = tree.children ?? []
+  for (let i = 0; i < blocks.length; i++) {
+    const first = blocks[i]
+    if (first.type !== 'paragraph') continue
+    const start = first.position?.start?.offset
+    const end = first.position?.end?.offset
+    if (start == null || end == null) continue
+    const split = /\]\(https?:\/\/mp\.weixin\.qq\.com\/s\?__([ \t]*\n\s*)biz=[^\s)]+\)/.exec(source.slice(start, end) + (
+      blocks[i + 1]?.type === 'paragraph' ? source.slice(end, blocks[i + 1].position?.end?.offset) : ''
+    ))
+    if (!split || start + split.index >= end) continue
+    const gap = split[1]
+    const cut = split.index + split[0].indexOf(gap)
+    const count = start + split.index + split[0].length > end ? 2 : 1
+    const raw = source.slice(start, blocks[i + count - 1].position?.end?.offset)
+    const parsed = markdownProcessor.parse(raw.slice(0, cut) + raw.slice(cut + gap.length))
+    const paragraph = parsed.children[0]
+    if (paragraph?.type !== 'paragraph' || parsed.children.length !== 1) continue
+    function containsLink(node: MdastNode): boolean {
+      if (node.type === 'link') {
+        return (node.position?.start?.offset ?? Infinity) < cut && (node.position?.end?.offset ?? 0) > cut
+      }
+      return node.children?.some(containsLink) ?? false
+    }
+    if (!containsLink(paragraph)) continue
+    // Keep preview selections and navigation aligned with the original source.
+    const line = first.position?.start?.line ?? 1
+    const skipped = gap.split('\n').length - 1
+    function relocate(node: MdastNode, base: number) {
+      for (const point of [node.position?.start, node.position?.end]) {
+        if (point?.offset == null) continue
+        const after = point.offset >= cut
+        point.offset += base + (after ? gap.length : 0)
+        if (point.line != null) point.line += line - 1 + (after ? skipped : 0)
+      }
+      node.children?.forEach(child => relocate(child, base))
+    }
+    relocate(paragraph, start)
+    blocks.splice(i, count, paragraph)
+  }
+}
 
 export function normalizeLatexDelimiters(source: string): string {
+  if (!source.includes('\\(') && !source.includes('\\[')) return source.replace(/\r\n/g, '\n')
   let inFence = false
   let inDisplayMath = false
   return source.split(/\r?\n/).map((line) => {
@@ -60,11 +97,20 @@ function splitArticleStrongText(node: MdastNode): MdastNode[] {
   return result
 }
 
-export function normalizeArticleStrong(node: MdastNode) {
+export function normalizeArticleStrong(node: MdastNode, source: string) {
   if (node.type === 'code' || node.type === 'inlineCode' || node.type === 'html') return
   if (!node.children) return
+  const [title, timestamp] = node.children
+  const link = timestamp?.children?.[0]
+  if (node.type === 'paragraph' && node.children.length === 2
+    && title.type === 'text' && /^\*{4}[^*]/.test(title.value ?? '')
+    && source.slice(title.position?.start?.offset, title.position?.end?.offset).startsWith('****')
+    && timestamp.type === 'strong' && timestamp.children?.length === 1
+    && link?.type === 'link' && /^\d{1,2}:\d{2}(?::\d{2})?$/.test(nodeText(link))) {
+    node.children = [{ type: 'strong', children: [{ ...title, value: title.value?.slice(4) }, link] }]
+  }
   node.children = node.children.flatMap((child) => {
-    normalizeArticleStrong(child)
+    normalizeArticleStrong(child, source)
     return child.type === 'text' ? splitArticleStrongText(child) : [child]
   })
 }
@@ -254,12 +300,13 @@ export function removeEmptyListItems(node: MdastNode) {
     .filter((child) => {
       if (node.type !== 'list' || child.type !== 'listItem') return true
       const children = child.children ?? []
-      if (children.some((grandchild) => grandchild.type === 'list')) return true
-      return children.length > 0 && children.some((grandchild) => {
-        if (grandchild.type === 'paragraph' || grandchild.type === 'heading' || grandchild.type === 'blockquote') return Boolean(nodeText(grandchild).trim())
-        return grandchild.type === 'image' || grandchild.type === 'code' || grandchild.type === 'table' || grandchild.type === 'math' || grandchild.type === 'thematicBreak' || Boolean(nodeText(grandchild).trim())
-      })
+      return children.some(hasListItemContent)
     })
+}
+
+function hasListItemContent(node: MdastNode): boolean {
+  if (['list', 'image', 'code', 'table', 'math', 'thematicBreak'].includes(node.type)) return true
+  return Boolean((node.value ?? node.alt)?.trim()) || (node.children?.some(hasListItemContent) ?? false)
 }
 
 /**
@@ -297,6 +344,7 @@ export function makeImplicitMarkdownHeadingsExplicit(source: string): { source: 
 export function renderMarkdownFragment(source: string, resolveUrl: MarkdownUrlResolver = (url) => url, outline?: readonly { depth: number; text: string; id: string }[]): string {
   const normalizedSource = normalizeMixedOrderedListSource(normalizeLatexDelimiters(source)).source
   const tree = markdownProcessor.parse(normalizedSource) as unknown as MdastNode
+  restoreWechatLinks(tree, normalizedSource)
   resolveMarkdownReferences(tree)
   promoteStandaloneImageLinks(tree)
   attachImageCaptions(tree)
@@ -304,7 +352,7 @@ export function renderMarkdownFragment(source: string, resolveUrl: MarkdownUrlRe
   promoteTimestampedParagraphs(tree)
   removeEmptyListItems(tree)
   restoreSplitStepsLists(tree, normalizedSource)
-  normalizeArticleStrong(tree)
+  normalizeArticleStrong(tree, normalizedSource)
   restoreClipboardCodeCards(tree, normalizedSource)
   const headings = (tree.children ?? []).filter((node) => node.type === 'heading').map((node, index) => ({ id: `moyue-heading-${index + 1}`, text: nodeText(node), depth: node.depth ?? 1 }))
   const context = createRenderContext(new Map((tree.children ?? []).filter(node => node.type === 'footnoteDefinition').map(node => [node.identifier ?? node.label ?? '', node])), headings)
