@@ -36,6 +36,7 @@ watch([code, language, () => props.themeMode, folded], async ([source, lang, mod
     return
   }
   const { highlightCode } = await import('../highlight')
+  if (stale) return
   const html = await highlightCode(source, lang, mode)
   if (!stale) highlighted.value = html
 }, { immediate: true })

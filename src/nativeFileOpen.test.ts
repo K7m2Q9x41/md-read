@@ -61,3 +61,16 @@ it('does not register native handlers in browser preview', async () => {
   expect(listen).not.toHaveBeenCalled()
   expect(invoke).not.toHaveBeenCalled()
 })
+
+it('unsubscribes when the window is disposed while native registration is pending', async () => {
+  const lifetime = new AbortController()
+  const open = vi.fn()
+  vi.mocked(invoke).mockResolvedValueOnce(['late.md'])
+  const binding = bindNativeFileOpen(open, vi.fn(), lifetime.signal)
+  lifetime.abort()
+  const stop = await binding
+  expect(unlisten).toHaveBeenCalledOnce()
+  expect(invoke).not.toHaveBeenCalled()
+  stop()
+  expect(unlisten).toHaveBeenCalledOnce()
+})

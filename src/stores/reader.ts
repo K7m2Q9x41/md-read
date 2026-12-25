@@ -38,6 +38,9 @@ export const useReaderStore = defineStore('reader', () => {
   const hiddenRecentDocuments = shallowRef(readHiddenRecentDocuments())
   const recentDocuments = computed(() => documents.value.filter((document) => !hiddenRecentDocuments.value.has(document.id)))
   const documentAssets = createDocumentAssets()
+  // Browser imports cannot be re-read from disk. Keep their original lookup
+  // table available for undo and path-only renames, independent of native blobs.
+  const browserAssets = new WeakMap<Record<string, string>, NonNullable<OpenedFile['assets']>>()
   onScopeDispose(documentAssets.clear)
   const pendingImports = new Map<string, ReaderDocument>()
   const restoredDocuments = new Map<string, Promise<void> | null>()
@@ -116,7 +119,7 @@ export const useReaderStore = defineStore('reader', () => {
     style.textContent = [theme.componentsCss, theme.codeCss, theme.mermaidCss].filter(Boolean).join('\n')
   }
 
-  async function parseOpenedFile(file: OpenedFile) {
+  async function parseOpenedFile(file: OpenedFile, reuseRemote = false) {
     try { await authorizeMarkdownAssets(file.path) } catch { /* binary loading below does not require the asset protocol */ }
     if (/\$|\\[(\[]|(?:```|~~~)\s*math/i.test(file.source)) await import('../markdown/mathRenderer')
     const urls: string[] = []
@@ -125,15 +128,47 @@ export const useReaderStore = defineStore('reader', () => {
     const firstDocument = large ? await parseMarkdownAsync(file.path, file.source, collect) : parseMarkdown(file.path, file.source, collect)
     const hasMedia = firstDocument.regions.some((region) => region.type === 'image' || region.type === 'video' || /<(?:img|video)\b/i.test(region.html))
     if (!hasMedia) { documentAssets.delete(firstDocument.id); return firstDocument }
-    const assets = { ...documentAssets.get(firstDocument.id), ...await createTauriAssetMap(file.path, urls), ...await createRemoteAssetMap(urls), ...file.assets }
-    documentAssets.set(firstDocument.id, assets)
+    const previous = documentAssets.get(firstDocument.id)
+    const imported = file.assets ?? (previous && browserAssets.get(previous))
+    const local = await createTauriAssetMap(file.path, urls)
+    // Edits can reuse downloaded images. An explicit reload still fetches
+    // fresh content, and failed downloads are never treated as cache hits.
+    const remoteUrls = reuseRemote && previous
+      ? urls.filter(url => !previous[url]?.startsWith('blob:'))
+      : urls
+    const remote = await createRemoteAssetMap(remoteUrls)
+    const assets: Record<string, string> = { ...previous, ...local, ...remote, ...imported }
     const hasPotentialLocalAsset = urls.some((url) => {
       const value = url.trim()
       return Boolean(value) && !value.startsWith('#') && !/^(?:https?:|mailto:|tel:|data:|blob:|\/\/)/i.test(value)
     })
     if (!Object.keys(assets).length && !hasPotentialLocalAsset) return firstDocument
-    const resolve: MarkdownUrlResolver = url => resolveMarkdownAssetUrl(file.path, url, assets)
-    return large ? parseMarkdownAsync(file.path, file.source, resolve) : parseMarkdown(file.path, file.source, resolve)
+    // Resolve only once, against the new assets with the previous version as
+    // fallback. Do not release old images until rendering succeeds.
+    const used = new Set<string>()
+    const resolve: MarkdownUrlResolver = url => {
+      const resolved = resolveMarkdownAssetUrl(file.path, url, assets)
+      if (resolved.startsWith('blob:')) used.add(resolved.split(/[?#]/, 1)[0])
+      return resolved
+    }
+    let parsed: ReaderDocument
+    try {
+      parsed = large ? await parseMarkdownAsync(file.path, file.source, resolve) : parseMarkdown(file.path, file.source, resolve)
+    } catch (error) {
+      const retained = new Set(Object.values(previous ?? {}))
+      for (const blob of new Set(Object.values({ ...local, ...remote }))) {
+        if (blob.startsWith('blob:') && !retained.has(blob)) URL.revokeObjectURL(blob)
+      }
+      throw error
+    }
+    if (previous) {
+      for (const [key, value] of Object.entries(previous)) {
+        if (assets[key] === value && !imported?.[key] && !used.has(value)) delete assets[key]
+      }
+    }
+    if (imported) browserAssets.set(assets, imported)
+    documentAssets.set(firstDocument.id, assets)
+    return parsed
   }
 
   function publishImports() {
@@ -210,7 +245,7 @@ export const useReaderStore = defineStore('reader', () => {
     if (pendingImports.has(id)) publishImports()
     const existing = documentById(id)
     if (!existing) return null
-    const document = await parseOpenedFile({ path: existing.path, source })
+    const document = await parseOpenedFile({ path: existing.path, source }, true)
     if (pendingImports.has(id)) publishImports()
     documents.value = [...documents.value.filter((item) => item.id !== id), document]
     await saveDocumentSnapshot(document)

@@ -77,6 +77,7 @@ async function updateCode() {
     return
   }
   const { highlightCode } = await import('../highlight')
+  if (request !== codeRequest) return
   const html = await highlightCode(props.region.textContent, String(props.region.metadata?.language ?? 'text'), props.themeMode)
   if (request === codeRequest) highlighted.value = html
 }
@@ -113,6 +114,7 @@ function toggleCodeFold() {
   activeCodeLine.value = ''
 }
 onUnmounted(() => {
+  codeRequest++
   if (copyTimer) window.clearTimeout(copyTimer)
   codeVisibilityObserver?.disconnect()
 })

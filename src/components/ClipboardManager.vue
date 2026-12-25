@@ -163,14 +163,16 @@ async function readClipboardSignature(): Promise<NativeClipboardSignature | null
   return text ? { kind: 'text', signature: `text:${hashText(text)}` } : null
 }
 
+let disposed = false
 async function checkClipboard(manual = false) {
-  if (historyLoading.value || (!captureEnabled.value && !manual) || isReading.value) return
+  if (disposed || historyLoading.value || (!captureEnabled.value && !manual) || isReading.value) return
   isReading.value = true
   errorMessage.value = ''
   try {
     const marker = await readClipboardSignature()
-    if (!marker || marker.signature === lastClipboardMarker) return
+    if (disposed || !marker || marker.signature === lastClipboardMarker) return
     const snapshot = await readClipboard()
+    if (disposed) return
     if (!snapshot || (snapshot.kind === 'text' && !snapshot.text?.length)) {
       lastClipboardMarker = marker.signature
       return
@@ -213,6 +215,7 @@ function stopPolling() {
 }
 
 function startPolling() {
+  if (disposed) return
   stopPolling()
   if (!captureEnabled.value) return
   void checkClipboard()
@@ -311,6 +314,7 @@ onMounted(async () => {
   startPolling()
 })
 onUnmounted(() => {
+  disposed = true
   stopPolling()
   if (statusTimer !== null) window.clearTimeout(statusTimer)
   if (persistTimer !== null) {

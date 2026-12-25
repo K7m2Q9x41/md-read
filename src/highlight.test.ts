@@ -38,3 +38,20 @@ describe('code highlighting aliases', () => {
     expect(await highlightCode('echo small', 'bash')).toContain('class="shiki ')
   })
 })
+
+it('keeps a frequently reused code block during a long browsing session', async () => {
+  const block = highlightCode('const keep = true', 'js')
+  await block
+  for (let i = 0; i < 160; i++) {
+    await highlightCode('const item = ' + i, 'js')
+    expect(highlightCode('const keep = true', 'js')).toBe(block)
+  }
+})
+
+it('evicts large HTML results before reaching the entry count limit', async () => {
+  const code = ('<'.repeat(1000) + '\n').repeat(20)
+  const first = highlightCode(code)
+  await first
+  for (let i = 0; i < 55; i++) await highlightCode(code + i)
+  expect(highlightCode(code)).not.toBe(first)
+})

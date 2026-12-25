@@ -31,3 +31,21 @@ it('shows skeletons instead of an empty state until clipboard history is restore
     localStorage.removeItem('moyue:clipboard-capture-enabled')
   }
 })
+
+it('does not restart clipboard polling after teardown during history loading', async () => {
+  vi.useFakeTimers()
+  const intervals = vi.spyOn(window, 'setInterval')
+  try {
+    for (let i = 0; i < 10; i++) {
+      vi.mocked(loadDurableData).mockResolvedValueOnce([])
+      const app = createApp(ClipboardManager)
+      app.mount(document.createElement('div'))
+      app.unmount()
+      await nextTick()
+    }
+    expect(intervals.mock.calls.filter(call => call[1] === 2000)).toHaveLength(0)
+  } finally {
+    intervals.mockRestore()
+    vi.useRealTimers()
+  }
+})

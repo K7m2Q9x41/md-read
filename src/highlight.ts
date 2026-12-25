@@ -11,14 +11,46 @@ export { normalizeCodeLanguage } from './codeLanguages'
 const themes = { light: 'github-light', dark: 'github-dark' } as const
 let highlighterPromise: ReturnType<typeof createHighlighterCore> | undefined
 const languagePromises = new Map<string, Promise<void>>()
-const htmlCache = new Map<string, Promise<string>>()
-const tokenCache = new Map<string, ReturnType<typeof tokenize>>()
-
-function remember<T>(cache: Map<string, T>, key: string, value: T) {
-  cache.set(key, value)
-  if (cache.size > 128) cache.delete(cache.keys().next().value!)
-  return value
+// A token carries two theme variants. Bound both the number of retained
+// blocks and their estimated cost; pending work is charged for its key.
+function highlightCache<T>(budget: number, cost: (result: T) => number) {
+  const entries = new Map<string, { task: Promise<T>; weight: number }>()
+  let total = 0
+  function remove(key: string) {
+    const entry = entries.get(key)
+    if (!entry) return
+    total -= entry.weight
+    entries.delete(key)
+  }
+  function trim() {
+    while (entries.size > 128 || total > budget) remove(entries.keys().next().value!)
+  }
+  return (key: string, render: () => Promise<T>) => {
+    const hit = entries.get(key)
+    if (hit) {
+      entries.delete(key)
+      entries.set(key, hit)
+      return hit.task
+    }
+    const entry = { task: render(), weight: key.length * 2 }
+    entries.set(key, entry)
+    total += entry.weight
+    trim()
+    entry.task.then(result => {
+      if (entries.get(key) !== entry) return
+      const extra = cost(result)
+      if (extra + entry.weight > budget) return remove(key)
+      total += extra
+      entry.weight += extra
+      trim()
+    }, () => { if (entries.get(key) === entry) remove(key) })
+    return entry.task
+  }
 }
+
+const htmlCache = highlightCache<string>(6 * 1024 * 1024, html => html.length * 2)
+const tokenCache = highlightCache<Awaited<ReturnType<typeof tokenize>>>(8 * 1024 * 1024,
+  lines => lines.reduce((bytes, line) => bytes + 64 + line.length * 320, 0))
 
 async function highlighterFor(language: string) {
   const loader = codeLanguageLoader(language)
@@ -49,7 +81,7 @@ export function codeTokens(code: string, language: string) {
   if (!canHighlightCode(code)) return Promise.resolve([])
   const lang = normalizeCodeLanguage(language)
   const key = `${lang}:${code}`
-  return tokenCache.get(key) ?? remember(tokenCache, key, tokenize(code, lang))
+  return tokenCache(key, () => tokenize(code, lang))
 }
 
 export function highlightCode(code: string, language = 'text', mode: ThemeManifest['mode'] = 'dark'): Promise<string> {
@@ -57,14 +89,12 @@ export function highlightCode(code: string, language = 'text', mode: ThemeManife
   const lang = normalizeCodeLanguage(language)
   const theme = themes[mode === 'light' ? 'light' : 'dark']
   const key = `${theme}:${lang}:${code}`
-  const cached = htmlCache.get(key)
-  if (cached) return cached
-  return remember(htmlCache, key, (async () => {
+  return htmlCache(key, async () => {
     try {
       const highlighter = await highlighterFor(lang)
       return highlighter?.codeToHtml(code, { lang, theme }) ?? plainCodeHtml(code)
     } catch {
       return plainCodeHtml(code)
     }
-  })())
+  })
 }

@@ -61,3 +61,24 @@ it('waits for pending reading progress even with a clean editor', async () => {
   await closing
   expect(native.invoke).toHaveBeenCalledWith('exit_app')
 })
+
+it('allows another close attempt if the exit command fails', async () => {
+  const report = vi.fn()
+  native.invoke.mockRejectedValueOnce(new Error('offline'))
+  await bindNativeClose(() => false, async () => true, report)
+  await native.handler?.({ preventDefault: vi.fn() })
+  expect(report).toHaveBeenCalledWith(expect.stringContaining('offline'))
+  await native.handler?.({ preventDefault: vi.fn() })
+  expect(native.invoke).toHaveBeenCalledTimes(2)
+})
+
+it('does not exit if the editor changes while reading progress is being flushed', async () => {
+  let revision = 'old'
+  const report = vi.fn()
+  await bindNativeClose(() => false, async () => true, report, async () => { revision = 'new' }, () => revision)
+  await native.handler?.({ preventDefault: vi.fn() })
+  expect(native.invoke).not.toHaveBeenCalled()
+  expect(report).toHaveBeenCalledOnce()
+  await native.handler?.({ preventDefault: vi.fn() })
+  expect(native.invoke).toHaveBeenCalledExactlyOnceWith('exit_app')
+})

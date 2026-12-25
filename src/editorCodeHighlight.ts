@@ -6,7 +6,7 @@ import { canHighlightCode, maxHighlightedCodeCharacters } from './codeDisplay'
 
 const codeColors = StateEffect.define<DecorationSet>()
 
-async function highlightVisibleCode(view: EditorView) {
+async function highlightVisibleCode(view: EditorView, stale: () => boolean) {
   const { state, viewport } = view
   const blocks: Array<{ from: number; code: string; lang: string }> = []
   syntaxTree(state).iterate({
@@ -35,9 +35,12 @@ async function highlightVisibleCode(view: EditorView) {
   })
   if (!blocks.length) return Decoration.none
   const { codeTokens } = await import('./highlight')
+  if (stale()) return Decoration.none
   const ranges: Range<Decoration>[] = []
   await Promise.all(blocks.map(async ({ from, code, lang }) => {
-    for (const line of await codeTokens(code, lang)) {
+    const lines = await codeTokens(code, lang)
+    if (stale()) return
+    for (const line of lines) {
       for (const token of line) {
         if (!token.content.trim()) continue
         const start = from + token.offset
@@ -75,7 +78,7 @@ export const editorCodeHighlight = ViewPlugin.fromClass(class {
 
   private refresh(view: EditorView) {
     const request = ++this.request
-    void highlightVisibleCode(view).then(decorations => {
+    void highlightVisibleCode(view, () => request !== this.request).then(decorations => {
       if (request === this.request && (decorations !== Decoration.none || this.decorations !== Decoration.none)) {
         view.dispatch({ effects: codeColors.of(decorations) })
       }

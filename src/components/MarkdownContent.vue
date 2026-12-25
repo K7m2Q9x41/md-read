@@ -29,6 +29,7 @@ watch(() => [props.codeRegion, props.themeMode, codeFolded.value] as const, asyn
   let current = true
   onCleanup(() => { current = false })
   const { highlightCode } = await import('../highlight')
+  if (!current) return
   const html = await highlightCode(region.textContent, String(region.metadata?.language ?? 'text'), mode)
   if (current) highlighted.value = html
 }, { immediate: true })

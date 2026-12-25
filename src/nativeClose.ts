@@ -6,6 +6,7 @@ export async function bindNativeClose(
   persistDraft: () => Promise<boolean>,
   reportError: (message: string) => void,
   flushProgress?: () => Promise<void>,
+  editorRevision?: () => unknown,
 ): Promise<() => void> {
   if (!isTauri()) return () => {}
   const appWindow = getCurrentWindow()
@@ -14,12 +15,23 @@ export async function bindNativeClose(
     event.preventDefault()
     if (closing) return
     closing = true
-    if (hasUnsavedDraft() && !(await persistDraft())) {
+    try {
+      const revision = editorRevision?.()
+      if (hasUnsavedDraft() && !(await persistDraft())) {
+        closing = false
+        reportError('草稿备份失败，已取消关闭；请先保存或另存副本')
+        return
+      }
+      if (flushProgress) await flushProgress()
+      if (revision !== editorRevision?.()) {
+        closing = false
+        reportError('关闭期间编辑内容发生变化，已取消关闭，请确认后重试')
+        return
+      }
+      await invoke('exit_app')
+    } catch (error) {
       closing = false
-      reportError('草稿备份失败，已取消关闭；请先保存或另存副本')
-      return
+      reportError('已取消关闭，请重试。' + (error instanceof Error ? error.message : String(error)))
     }
-    if (flushProgress) await flushProgress()
-    await invoke('exit_app')
   })
 }

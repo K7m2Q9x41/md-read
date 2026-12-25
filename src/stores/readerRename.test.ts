@@ -328,3 +328,48 @@ it('indexes a large library once across repeated document switches', () => {
   }
   expect(reads).toBe(2100)
 })
+
+it('releases superseded images across 40 edits while preserving the current image', async () => {
+  const store = useReaderStore()
+  const { resolveObjectURL } = await import('node:buffer')
+  const created: string[] = []
+  const pixels = new Uint8Array(256 * 1024)
+  const image = (n: number) => 'https://mmbiz.qpic.cn/' + n + '.png'
+  vi.mocked(createRemoteAssetMap).mockImplementation(async urls =>
+    Object.fromEntries([...new Set(urls)].map(url => {
+      const blob = URL.createObjectURL(new Blob([pixels], { type: 'image/png' }))
+      created.push(blob)
+      return [url, blob]
+    })))
+  try {
+    await store.addOpenedFiles([{ path: 'media.md', source: '![img](' + image(0) + ')' }], { persist: false })
+    const id = store.currentDocumentId!
+    for (let i = 1; i <= 40; i++) await store.replaceDocumentSource(id, '![img](' + image(i) + ')')
+    expect(Object.keys(store.getDocumentAssets(id))).toHaveLength(1)
+    expect(created).toHaveLength(41)
+    expect(created.filter(url => resolveObjectURL(url))).toEqual([created[40]])
+    expect(resolveObjectURL(created[40])?.size).toBe(pixels.length)
+    store.$dispose()
+    expect(resolveObjectURL(created[40])).toBeUndefined()
+  } finally { created.forEach(url => URL.revokeObjectURL(url)) }
+})
+
+it('does not fetch an unchanged remote image again on every editor save', async () => {
+  const store = useReaderStore()
+  const url = 'https://mmbiz.qpic.cn/cover.png'
+  let downloads = 0
+  vi.mocked(createRemoteAssetMap).mockImplementation(async (urls): Promise<Record<string, string>> => {
+    if (![...urls].includes(url)) return {}
+    downloads++
+    return { [url]: 'blob:cover' }
+  })
+  const source = '![image](' + url + ')'
+  await store.addOpenedFiles([{ path: 'image-edits.md', source }], { persist: false })
+  for (let i = 0; i < 30; i++) {
+    await store.replaceDocumentSource(store.currentDocumentId!, source + '\n\nEdit ' + i)
+  }
+  expect(downloads).toBe(1)
+  expect(store.getDocumentAssets(store.currentDocumentId!)[url]).toBe('blob:cover')
+  await store.reloadDocument({ path: 'image-edits.md', source })
+  expect(downloads).toBe(2)
+})

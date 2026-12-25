@@ -89,6 +89,7 @@ import { localEditorImagePath } from './fileService'
 import { orderRecentFolders, pinRecentFolder, recentFolderContainsDocument, rememberRecentFolder, removeRecentFolder, type RecentFolder } from './recentFolders'
 
 import { readEditorDraft, saveEditorDraft, removeEditorDraft, migrateEditorDrafts, hasSaveConflict, editorAssetMap } from './editorDrafts'
+import { createEditorSaveQueue, EditorSyncError } from './editorSaveQueue'
 import { useComparisonEditor } from './useComparisonEditor'
 import { startupStylesReady } from './startup'
 import { activeAppDialog, chooseAppOption, confirmAppAction, promptAppText } from './appDialog'
@@ -651,7 +652,7 @@ const comparisonStatus = computed(() => {
 })
 let editorAutoSaveTimer: number | null = null
 let editorDraftTimer: number | null = null
-let editorDraftPending = false
+let editorDraftPending = 0
 type EditorImageTarget = NonNullable<ReturnType<InstanceType<typeof MarkdownEditorComponent>['imageAt']>>
 const editorContextMenu = ref<{ x: number; y: number; image?: EditorImageTarget; local?: string; managed?: boolean; hasSelection: boolean; comparisonId?: string } | null>(null)
 const editorContextMenuElement = ref<HTMLElement | null>(null)
@@ -671,7 +672,8 @@ let tableEditorHistoryGroup = ''
 const editorCodeLanguage = ref(advancedSettings.value.defaultCodeLanguage)
 const lastMediaAction = ref<{ source: string; path: string | null } | null>(null)
 const editorOriginalSource = ref('')
-const editorSaveTask = shallowRef<Promise<boolean> | null>(null)
+const editorSaves = createEditorSaveQueue()
+const editorSaveTask = editorSaves.running
 const editorSaving = computed(() => editorSaveTask.value !== null)
 const editorCursor = ref({ line: 1, column: 1 })
 const editorCursorOffset = ref(0)
@@ -689,6 +691,7 @@ function saveLabel(path: string, dirty: boolean, failed: boolean, backedUp: bool
 const editorStatus = computed(() => {
   if (editorSaving.value) return '正在保存…'
   if (editorConflict.value) return '原文件有外部修改'
+  if (!editorDirty.value && visibleSaveIssue.value?.title === '本地已保存，应用同步失败') return visibleSaveIssue.value.title
   if (editorBackupError.value) return visibleSaveIssue.value ? '保存和备份均失败' : '草稿备份失败'
   return saveLabel(editorDocumentPath.value, editorDirty.value, !!visibleSaveIssue.value, backedUpSource.value === editorSourceForSave.value)
 })
@@ -744,9 +747,11 @@ let readerTargetTimer: number | null = null
 const readerOutlineNavigation = createReaderOutlineNavigation()
 let readerStepWheelAt = -Infinity
 let readerZoomWheelAt = -Infinity
-let stopNativeFileDrop: (() => void) | null = null
-let stopNativeFileOpen: (() => void) | null = null
-let stopNativeClose: (() => void) | null = null
+const nativeLifetime = new AbortController()
+function registerNativeCleanup(stop: () => void) {
+  if (nativeLifetime.signal.aborted) stop()
+  else nativeLifetime.signal.addEventListener('abort', () => stop(), { once: true })
+}
 const documentWatchers = new Map<string, () => void>()
 const documentReloadTimers = new Map<string, number>()
 let documentWatchRequest = 0
@@ -2025,7 +2030,7 @@ async function closeEditor() {
       if (choice !== 'save' && choice !== 'discard') return false
       if (choice === 'save') {
         if (editorConflict.value) { showConflict(); return false }
-        saveEditor()
+        if (!saveEditor()) return false
         continue
       }
     }
@@ -2095,7 +2100,7 @@ async function persistEditorDraft() {
     editorDraftTimer = null
   }
   if (!editorOpen.value || !editorDocumentPath.value) return true
-  editorDraftPending = true
+  editorDraftPending++
   const path = editorDocumentPath.value
   const source = editorSourceForSave.value
   const dirty = editorDirty.value
@@ -2110,12 +2115,26 @@ async function persistEditorDraft() {
     if (editorDocumentPath.value !== path) return false
     editorBackupError.value = '草稿备份失败（应用存储不可用），请立即保存或另存副本'
     return false
-  } finally { editorDraftPending = false }
+  } finally { editorDraftPending-- }
 }
 
 function scheduleEditorDraft() {
   if (editorDraftTimer !== null) window.clearTimeout(editorDraftTimer)
   editorDraftTimer = window.setTimeout(() => { void persistEditorDraft() }, 120)
+}
+
+async function backupBeforeExit() {
+  while (editorSaveTask.value || comparisonDraft.value?.saving) {
+    await Promise.all([editorSaveTask.value, comparisonDraft.value?.saving])
+  }
+  const main = editorSourceForSave.value
+  const other = comparisonDraft.value?.source
+  const results = await Promise.all([persistEditorDraft(), comparisonEditor.backup()])
+  if (main !== editorSourceForSave.value || other !== comparisonDraft.value?.source ||
+      editorSaveTask.value || comparisonDraft.value?.saving) {
+    throw new Error('编辑内容仍在变化，请停止输入后重试')
+  }
+  return results.every(Boolean)
 }
 
 function protectUnsavedEditor(event: BeforeUnloadEvent) {
@@ -2257,16 +2276,24 @@ function isRealDocumentPath(path: string) {
 }
 
 function saveEditor() {
-  if (editorConflict.value && editorOpen.value) return showConflict()
-  const document = lookupReaderDocument(editorDocumentId.value)
-  if (!document || !editorOpen.value || editorSaving.value || filePathKey(document.path) === filesystemMovingSource.value) return
-  saveIssue.value = undefined
-  editorSaveTask.value = persistEditorChanges(document).finally(() => { editorSaveTask.value = null })
+  if (!editorOpen.value) return
+  if (editorConflict.value) { showConflict(); return }
+  const id = editorDocumentId.value
+  return editorSaves.request(editorSourceForSave.value, async source => {
+    if (!editorOpen.value || editorDocumentId.value !== id || editorConflict.value) return false
+    const document = lookupReaderDocument(id)
+    if (!document || (filesystemMovingSource.value && filePathKey(document.path) === filesystemMovingSource.value)) {
+      await persistEditorDraft()
+      notify(document ? '文件正在移动，请稍后重试保存' : '未找到原文档，请另存草稿副本')
+      return false
+    }
+    saveIssue.value = undefined
+    return persistEditorChanges(document, source)
+  })
 }
 
-async function persistEditorChanges(document: ReaderDocument) {
+async function persistEditorChanges(document: ReaderDocument, sourceToSave: string) {
   const assets = [...stagedAssets]
-  const sourceToSave = editorSourceForSave.value
   const original = editorOriginalSource.value
   const documentId = document.id
   try {
@@ -2290,21 +2317,28 @@ async function persistEditorChanges(document: ReaderDocument) {
         if (removed < assets.length) { notify('已保存，仍被引用的图片已保留'); return true }
       } catch { notify('已保存，部分旧图片未清理'); return true }
     }
-    notify('Markdown 已保存')
+    if (editorDocumentId.value === documentId && !editorDirty.value) notify('Markdown 已保存')
     return true
   } catch (error) {
     if (editorDocumentId.value === documentId) {
-      editorConflict.value = String(error).includes('其他程序修改')
+      if (error instanceof EditorSyncError) editorOriginalSource.value = sourceToSave
+      editorConflict.value = !(error instanceof EditorSyncError) && String(error).includes('其他程序修改')
       await persistEditorDraft()
     }
-    saveIssue.value = operationIssue(documentId, true, 'Markdown 保存失败', error, saveEditor)
+    saveIssue.value = operationIssue(documentId, true, error instanceof EditorSyncError ? '本地已保存，应用同步失败' : 'Markdown 保存失败', error, saveEditor)
     return false
   }
 }
 
 async function writeEditorSource(document: ReaderDocument, source: string, baseline: string) {
-  if (isRealDocumentPath(document.path)) await writeMarkdownFile(document.path, source, baseline)
-  await store.replaceDocumentSource(document.id, source)
+  const local = isRealDocumentPath(document.path)
+  if (local) await writeMarkdownFile(document.path, source, baseline)
+  try {
+    if (!await store.replaceDocumentSource(document.id, source)) throw new Error('原文档已不在工作区')
+  } catch (error) {
+    if (local) throw new EditorSyncError(error)
+    throw error
+  }
 }
 
 function updateEditorCursor({ offset, line, column }: { offset: number; line: number; column: number }) {
@@ -5785,18 +5819,20 @@ async function boot() {
   try {
     await store.bootstrap()
     await startupStylesReady
+    if (nativeLifetime.signal.aborted) return
     store.clearFocus()
     if (store.currentDocument) {
       view.value = 'reader'
       await nextTick()
+      if (nativeLifetime.signal.aborted) return
       invalidateRegionLayout()
       syncVirtualViewport()
       observeReaderLayout()
       restoreScroll()
     }
-    stopNativeFileOpen = await bindNativeFileOpen(openAssociatedMarkdown, error => {
+    await bindNativeFileOpen(openAssociatedMarkdown, error => {
       notify(error instanceof Error ? error.message : String(error))
-    })
+    }, nativeLifetime.signal)
   } catch (error) {
     notify(error instanceof Error ? error.message : '阅读空间初始化失败')
   } finally {
@@ -5808,12 +5844,15 @@ onMounted(() => {
   void boot()
   if (isTauriRuntime()) {
     void import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().isAlwaysOnTop()).then(value => { editorAlwaysOnTop.value = value }).catch(() => {})
+    const editorRevision = computed(() => [editorDocumentId.value, editorSource.value,
+      comparisonDraft.value?.document.id, comparisonDraft.value?.source])
     void bindNativeClose(
-      () => editorDirty.value || comparisonDirty.value,
-      async () => (await Promise.all([persistEditorDraft(), comparisonEditor.backup()])).every(Boolean),
+      () => editorDirty.value || comparisonDirty.value || editorSaving.value || !!comparisonDraft.value?.saving || editorDraftPending > 0,
+      backupBeforeExit,
       notify,
       readingProgress.flush,
-    ).then(stop => { stopNativeClose = stop }).catch(() => notify('无法启用关闭前草稿保护'))
+      () => editorRevision.value,
+    ).then(registerNativeCleanup).catch(() => notify('无法启用关闭前草稿保护'))
   }
   void migrateEditorDrafts()
   void loadDurableData('moyue:clipboard-history', value => Array.isArray(value) ? value : null)
@@ -5839,6 +5878,7 @@ onMounted(() => {
 onUnmounted(() => {
   mindmapClickGuard?.abort()
   void persistEditorDraft()
+  clearEditorInlineAssets()
   void comparisonEditor.backup()
   if (!isTauriRuntime()) window.removeEventListener('beforeunload', protectUnsavedEditor)
   if (editorAutoSaveTimer !== null) window.clearInterval(editorAutoSaveTimer)
@@ -5850,9 +5890,7 @@ onUnmounted(() => {
   document.removeEventListener('pointerdown', closeOutsideMindmapMenu, true)
   document.removeEventListener('focusin', closeOutsideMindmapMenu, true)
   stopFocusTimer()
-  stopNativeFileDrop?.()
-  stopNativeFileOpen?.()
-  stopNativeClose?.()
+  nativeLifetime.abort()
   stopAllDocumentWatchers()
   directoryWatchRequest++
   if (directoryPathTimer !== null) window.clearInterval(directoryPathTimer)
@@ -6416,7 +6454,8 @@ async function bindNativeFileDrop() {
   if (!isTauriRuntime()) return
   try {
     const { getCurrentWebview } = await import('@tauri-apps/api/webview')
-    stopNativeFileDrop = await getCurrentWebview().onDragDropEvent(({ payload }) => {
+    if (nativeLifetime.signal.aborted) return
+    const stop = await getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (payload.type === 'enter') draggingMedia.value = advancedSettings.value.dropBehavior === 'insert'
         && (editorOpen.value || !!comparisonDraft.value) && payload.paths.some(path => nativeDroppedImage.test(path))
       if (payload.type === 'enter' || payload.type === 'over') draggingFiles.value = true
@@ -6428,6 +6467,7 @@ async function bindNativeFileDrop() {
         void importNativeDroppedPaths(payload.paths, Boolean(target?.closest('.second-document-editor')), x / window.devicePixelRatio, y / window.devicePixelRatio)
       }
     })
+    registerNativeCleanup(stop)
   } catch (error) {
     notify(error instanceof Error ? `拖拽监听启动失败：${error.message}` : '拖拽监听启动失败')
   }

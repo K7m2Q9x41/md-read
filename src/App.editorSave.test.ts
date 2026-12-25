@@ -487,3 +487,37 @@ it('saves with the button and Ctrl+S when a live session predates the store inde
     await vi.waitFor(() => expect(host.querySelector('.editor-save-state')?.textContent).toContain('已保存到应用'))
   }
 })
+
+it('saves the latest requested revision while retaining later typing as a draft', async () => {
+  const pinia = createPinia()
+  const store = useReaderStore(pinia)
+  vi.spyOn(store, 'bootstrap').mockResolvedValue()
+  await store.addOpenedFiles([{ path: 'switch-origin.md', source: '# Original' }], { persist: false })
+  const original = store.replaceDocumentSource
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const write = vi.spyOn(store, 'replaceDocumentSource').mockImplementationOnce(async (id, source) => {
+    await gate
+    return original(id, source)
+  })
+  const host = document.body.appendChild(document.createElement('div'))
+  const app = createApp(App).use(pinia)
+  app.mount(host)
+  unmount = () => app.unmount()
+  const edit = () => [...host.querySelectorAll('button')].find(el => el.textContent?.trim() === '编辑')
+  await vi.waitFor(() => expect(edit()).toBeDefined())
+  edit()!.click()
+  await vi.waitFor(() => expect(host.querySelector('[data-test="editor"]')).not.toBeNull())
+  const input = host.querySelector<HTMLTextAreaElement>('[data-test="editor"]')!
+  for (const text of ['first', 'second', 'third', 'draft']) {
+    input.value = text
+    input.dispatchEvent(new Event('input'))
+    if (text !== 'draft') window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))
+  }
+  release()
+  await vi.waitFor(() => expect(store.currentDocument?.source).toBe('third'))
+  expect(write.mock.calls.map(call => call[1])).toEqual(['first', 'third'])
+  await vi.waitFor(async () => expect(await drafts.readEditorDraft('switch-origin.md')).toMatchObject({
+    source: 'draft', baseSource: 'third',
+  }))
+})

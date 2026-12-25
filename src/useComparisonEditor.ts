@@ -1,3 +1,4 @@
+import { createEditorSaveQueue, EditorSyncError } from './editorSaveQueue'
 import { computed, reactive, shallowRef, watch } from 'vue'
 import { hasSaveConflict, readEditorDraft, removeEditorDraft, saveEditorDraft } from './editorDrafts'
 import { preserveLineEndings } from './editorInput'
@@ -70,12 +71,13 @@ export function useComparisonEditor(
     }
   }
 
+  const saves = createEditorSaveQueue()
   function save() {
     const draft = session.value
-    if (!draft || draft.saving) return draft?.saving
-    const source = sourceForSave(draft)
-    draft.saveError = ''
-    draft.saving = (async () => {
+    if (!draft || draft.conflict) return
+    const task = saves.request(sourceForSave(draft), async source => {
+      if (session.value !== draft || draft.conflict) return false
+      draft.saveError = ''
       try {
         await writeSource(draft.document, source, draft.baseline)
         draft.baseline = source
@@ -83,15 +85,16 @@ export function useComparisonEditor(
         await backup(draft)
         return true
       } catch (error) {
-        if (String(error).includes('其他程序修改')) draft.conflict = true
-        draft.saveError = `Markdown 保存失败：${String(error)}`
+        if (error instanceof EditorSyncError) draft.baseline = source
+        else if (String(error).includes('其他程序修改')) draft.conflict = true
+        draft.saveError = error instanceof EditorSyncError ? error.message : `Markdown 保存失败：${String(error)}`
         await backup(draft)
         return false
-      } finally {
-        draft.saving = null
       }
-    })()
-    return draft.saving
+    })
+    draft.saving = task
+    void task.then(() => { if (draft.saving === task) draft.saving = null })
+    return task
   }
 
   async function close() {

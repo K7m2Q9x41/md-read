@@ -5,7 +5,8 @@ import { renderSimpleFlowchart } from '../flowchart'
 import AppIcon from './AppIcon.vue'
 
 const mermaidCache = new Map<string, Promise<string>>()
-const MERMAID_CACHE_LIMIT = 64
+// Each mounted diagram owns its own history of edits.
+const MERMAID_CACHE_LIMIT = 3
 let mermaidModule: Promise<typeof import('mermaid')['default']> | null = null
 let initializedThemeKey = ''
 
@@ -102,6 +103,7 @@ async function render() {
     if (request !== renderRequest) return
     svg.value = simpleSvg
     await nextTick()
+    if (request !== renderRequest) return
     measureDiagram()
     emit('rendered')
     return
@@ -109,6 +111,7 @@ async function render() {
 
   try {
     const mermaid = await loadMermaid()
+    if (request !== renderRequest) return
     const shell = document.querySelector<HTMLElement>('.app-shell')
     const styles = shell ? getComputedStyle(shell) : getComputedStyle(document.documentElement)
     const token = (name: string, fallback: string) => styles.getPropertyValue(name).trim() || fallback
@@ -156,6 +159,7 @@ async function render() {
     errorDetail.value = rawMessage.split('\n')[0] ?? rawMessage
   }
   await nextTick()
+  if (request !== renderRequest) return
   if (svg.value) {
     measureDiagram()
     emit('rendered')
@@ -174,7 +178,11 @@ onMounted(() => {
     if (root.value) visibilityObserver.observe(root.value)
   }
 })
-onUnmounted(() => visibilityObserver?.disconnect())
+onUnmounted(() => {
+  renderRequest++
+  visibilityObserver?.disconnect()
+  mermaidCache.clear()
+})
 watch(() => [props.code, props.themeKey, props.nativeLabels, store.activeThemeId], () => {
   if (shouldRender.value) void render()
 })
