@@ -1,5 +1,15 @@
 import type { ReaderDocument, ReaderRegion } from './types'
 
+export function sourceCharacters(text: string) {
+  let count = 0
+  for (const char of text) if (!/\s/.test(char)) count++
+  return count
+}
+
+export function readingMinutes(count: number) {
+  return Math.max(1, Math.ceil(count / 400))
+}
+
 type StatisticsDocument = Pick<ReaderDocument, 'source'> & {
   headings: readonly unknown[]
   regions: ReadonlyArray<Pick<ReaderRegion, 'type' | 'textContent'>>

@@ -1,19 +1,21 @@
 <script setup lang="ts">
 import { formatClipboardToMarkdown } from '../pasteMarkdown'
 import { computed, getCurrentInstance, h, render, onMounted, onBeforeUnmount, ref, watch } from 'vue'
-import { Compartment, EditorState, Prec } from '@codemirror/state'
-import { EditorView, keymap, drawSelection, dropCursor, lineNumbers, highlightActiveLine } from '@codemirror/view'
+import { Compartment, EditorState, Prec, StateEffect, StateField, Transaction } from '@codemirror/state'
+import { Decoration, type DecorationSet, EditorView, keymap, drawSelection, dropCursor, lineNumbers, highlightActiveLine } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, isolateHistory, undo, redo, undoDepth, redoDepth } from '@codemirror/commands'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { Subscript, Superscript } from '@lezer/markdown'
 import { syntaxHighlighting, defaultHighlightStyle, syntaxTree } from '@codemirror/language'
 import { isTopLevelParagraph } from '../editorInput'
+import { paragraphFocus, writingStreak } from '../editorImmersion'
 import { currentCodeFence, liveMarkdown } from '../liveMarkdown'
 import { editorCodeHighlight } from '../editorCodeHighlight'
 import { editorCodeFolding } from '../editorCodeFolding'
 import type { ThemeManifest } from '../types'
 import { editorDirectoryTrees } from '../parser'
 import EditorDirectoryNavigator from './EditorDirectoryNavigator.vue'
+import EditorSelectionBar from './EditorSelectionBar.vue'
 import MermaidBlock from './MermaidBlock.vue'
 
 const props = withDefaults(defineProps<{ modelValue: string; directoryTreeSource?: string; live: boolean; spellcheck: boolean; typewriter: boolean; focusMode: boolean; themeMode?: ThemeManifest['mode']; autofocusing?: boolean; resolveUrl: (url: string) => string }>(), { autofocusing: true })
@@ -31,9 +33,34 @@ const emit = defineEmits<{
   'refresh-directory-tree': []
 }>()
 const host = ref<HTMLElement | null>(null)
+const streak = writingStreak()
+function revealControls() {
+  streak.reset()
+  view?.dom.classList.remove('quiet-writing')
+}
+const formatBar = ref<InstanceType<typeof EditorSelectionBar>>()
+function stopTyping() {
+  view?.dom.classList.remove('is-typing')
+}
+function leaveEditor(event: FocusEvent) {
+  revealControls()
+  if (!(event.relatedTarget instanceof Node && host.value?.parentElement?.contains(event.relatedTarget))) {
+    stopTyping()
+    formatBar.value?.hide()
+  }
+}
 const fallback = ref(false)
 const failed = ref(false)
 const appearance = new Compartment()
+const setMatches = StateEffect.define<DecorationSet>()
+const findHighlights = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, tr) {
+    for (const effect of tr.effects) if (effect.is(setMatches)) return effect.value
+    return tr.docChanged ? Decoration.none : value
+  },
+  provide: field => EditorView.decorations.from(field),
+})
 let view: EditorView | null = null
 let publishing = false
 let lastCell: HTMLTextAreaElement | null = null
@@ -130,6 +157,7 @@ function jumpToDocumentEdge(edge: 'start' | 'end') {
 }
 
 function onSelectionMouseDown(event: MouseEvent) {
+  formatBar.value?.hide()
   const target = event.target
   if (event.button !== 0 || !(target instanceof Element) || !target.closest('.cm-content')) return
   cancelTypewriterCenter()
@@ -167,7 +195,10 @@ function resetSelectionDrag() {
   selectionScrollTop = null
 }
 function onSelectionMouseUp(event: MouseEvent) {
-  if (event.isTrusted && event.button === 0) resetSelectionDrag()
+  if (event.isTrusted && event.button === 0) {
+    if (selectionPointerDown && !selectionDragFrozen && view) formatBar.value?.show(view)
+    resetSelectionDrag()
+  }
 }
 function finishSelectionDrag(event: MouseEvent | FocusEvent) {
   cancelTypewriterCenter()
@@ -213,7 +244,11 @@ const liveExtensions = liveMarkdown({ resolveUrl: url => props.resolveUrl(url), 
   render(node, root)
   return () => render(null, root)
 } })
-const extensions = () => [props.live && !fallback.value ? liveExtensions : [lineNumbers(), syntaxHighlighting(defaultHighlightStyle)], EditorView.contentAttributes.of({ 'aria-label': props.live && !fallback.value ? 'Markdown 所见即所得编辑器' : 'Markdown 源码编辑器', spellcheck: String(props.spellcheck) })]
+const extensions = () => [
+  props.live && !fallback.value ? liveExtensions : [lineNumbers(), syntaxHighlighting(defaultHighlightStyle)],
+  props.focusMode && !fallback.value ? paragraphFocus : [],
+  EditorView.contentAttributes.of({ 'aria-label': props.live && !fallback.value ? 'Markdown 所见即所得编辑器' : 'Markdown 源码编辑器', spellcheck: String(props.spellcheck) }),
+]
 
 function replaceSource(value: string, start?: number, end = start, isolated = false) {
   if (!view) return
@@ -249,11 +284,31 @@ onMounted(() => {
     // Tauri's packaged CSP requires dynamic editor styles to reuse its style nonce.
     EditorView.cspNonce.of(document.querySelector<HTMLStyleElement>('style[nonce]')?.nonce ?? ''),
     EditorState.lineSeparator.of('\n'), ...(fallback.value ? [] : [markdown({ base: markdownLanguage, extensions: [Subscript, Superscript] }), editorCodeHighlight]), history(), drawSelection(), dropCursor(), highlightActiveLine(), EditorView.lineWrapping,
-    keymap.of([...historyKeymap, ...defaultKeymap]), appearance.of(extensions()), editorCodeFolding,
+    keymap.of([...historyKeymap, ...defaultKeymap]), appearance.of(extensions()), editorCodeFolding, findHighlights,
     // Ignore pending caret reveals while the mouse is selecting. Edge scrolling uses the scroller directly.
     EditorView.scrollHandler.of(() => selectionPointerDown && !selectionDragFrozen),
+    EditorView.scrollMargins.of(editor => props.typewriter || selectionPointerDown ? null :
+      { bottom: Math.min(editor.defaultLineHeight * 3, editor.scrollDOM.clientHeight / 4) }),
     Prec.high(EditorView.domEventHandlers({
-      keydown(event) { emit('keydown', event); return event.defaultPrevented },
+      keydown(event, editor) {
+        if (event.isComposing || event.keyCode === 229) return false
+        if (event.key === 'Escape') revealControls()
+        if (event.key === 'Escape' && formatBar.value?.escape()) {
+          event.stopPropagation()
+          return true
+        }
+        if (event.altKey && event.key === 'F10' && !editor.state.selection.main.empty) {
+          formatBar.value?.show(editor, true, 0)
+          return true
+        }
+        emit('keydown', event)
+        return event.defaultPrevented
+      },
+      compositionstart(_, editor) {
+        formatBar.value?.hide()
+        cancelTypewriterCenter()
+        editor.dom.classList.remove('has-caret-glide')
+      },
     })),
     EditorView.domEventHandlers({
       paste(event) { emit('paste', event); return event.defaultPrevented },
@@ -264,28 +319,40 @@ onMounted(() => {
       if (update.docChanged || (update.selectionSet && !update.transactions.some(transaction => transaction.isUserEvent('select.outline')))) cancelOutlineJump()
       if (update.docChanged) { publishing = true; try { emit('update:modelValue', update.state.doc.toString()) } finally { publishing = false } }
       if (update.docChanged || update.selectionSet) {
+        formatBar.value?.hide()
+        const keyboardSelection = update.transactions.some(t => t.annotation(Transaction.userEvent) === 'select' || t.isUserEvent('select.keyboard'))
+        if (!selectionPointerDown && !update.docChanged && keyboardSelection) {
+          formatBar.value?.show(update.view)
+        }
+        if (update.docChanged && update.transactions.some(t => t.isUserEvent('input.type'))) {
+          update.view.dom.classList.add('is-typing')
+          if (streak.type(performance.now())) update.view.dom.classList.add('quiet-writing')
+        } else if (!update.state.selection.main.empty) {
+          revealControls()
+        }
         cancelTypewriterCenter()
-        const offset = update.state.selection.main.from
+        const offset = update.state.selection.main.head
         const line = update.state.doc.lineAt(offset)
         const previous = update.startState.selection.main
         const current = update.state.selection.main
-        const localMove = previous.empty && current.empty && Math.abs(current.head - previous.head) <= 32
-          && Math.abs(line.number - update.startState.doc.lineAt(previous.head).number) <= 1
-        const typingOrKeyboard = update.transactions.some(transaction =>
-          transaction.isUserEvent('input.type') || transaction.isUserEvent('delete') || transaction.isUserEvent('select.keyboard'))
+        const localMove = previous.empty && current.empty && Math.abs(current.head - previous.head) <= 4
+          && line.number === update.startState.doc.lineAt(previous.head).number
+        const typingOrKeyboard = keyboardSelection || update.transactions.some(transaction =>
+          transaction.isUserEvent('input.type') || transaction.isUserEvent('delete'))
         update.view.dom.classList.toggle('has-caret-glide', props.live && !fallback.value && localMove && typingOrKeyboard && !update.view.composing
           && !update.transactions.some(transaction => transaction.isUserEvent('input.type.compose')))
         cursorLine.value = line.number
         emit('caret', { offset, line: line.number, column: offset - line.from + 1 })
         emit('history', { undo: undoDepth(update.state) > 0, redo: redoDepth(update.state) > 0 })
-        if (props.typewriter && !selectionPointerDown && !update.transactions.some(transaction => transaction.isUserEvent('select.pointer') || transaction.isUserEvent('select.outline') || transaction.isUserEvent('select.document-edge') || transaction.isUserEvent('select.fold') || transaction.isUserEvent('select.table') || transaction.isUserEvent('input.table'))) {
+        if (props.typewriter && !update.view.composing && !selectionPointerDown && !update.transactions.some(transaction => transaction.isUserEvent('select.pointer') || transaction.isUserEvent('select.outline') || transaction.isUserEvent('select.document-edge') || transaction.isUserEvent('select.fold') || transaction.isUserEvent('select.table') || transaction.isUserEvent('input.table'))) {
           typewriterFrame = requestAnimationFrame(() => {
             typewriterFrame = null
-            centerCaret()
+            if (!view?.composing) centerCaret()
           })
         }
       }
       if (update.viewportChanged && !update.docChanged && !update.selectionSet) update.view.dom.classList.remove('has-caret-glide')
+      if (update.geometryChanged || update.viewportChanged) formatBar.value?.reposition()
       if (activeDirectoryTree.value && (update.geometryChanged || update.viewportChanged)) update.view.requestMeasure(treeAnchorMeasure)
     }),
   ] }) })
@@ -316,11 +383,13 @@ function restoreSelectionScroll() {
   if (Math.abs(scroller.scrollTop - top) > 1) scroller.scrollTo({ top, behavior: 'instant' })
 }
 function onEditorScroll() {
+  formatBar.value?.reposition()
   restoreSelectionScroll()
   if (activeDirectoryTree.value) view?.requestMeasure(treeAnchorMeasure)
 }
 watch(() => props.modelValue, value => { if (!publishing && view?.state.doc.toString() !== value) replaceSource(value) })
-watch(() => [props.live, props.spellcheck], () => {
+watch(() => [props.live, props.spellcheck, props.focusMode], () => {
+  revealControls()
   cancelOutlineJump()
   view?.dispatch({ effects: appearance.reconfigure(extensions()) })
 })
@@ -343,6 +412,38 @@ onBeforeUnmount(() => {
 })
 
 defineExpose({
+  selectionForFind() {
+    if (!view) return ''
+    const { from, to } = view.state.selection.main
+    const value = view.state.sliceDoc(from, to)
+    if (!props.live || fallback.value || !value || value.includes('\n')) return value
+    const node = syntaxTree(view.state).resolve(from, 1)
+    if (!/^ATXHeading/.test(node.name) && !/^ATXHeading/.test(node.parent?.name ?? '')) return value
+    return value.replace(/^ {0,3}#{1,6}[ \t]+/, '').replace(/[ \t]+#+[ \t]*$/, '')
+  },
+  writingOffset() {
+    if (!view) return 0
+    const head = view.state.selection.main.head
+    const bounds = view.scrollDOM.getBoundingClientRect()
+    const caret = view.coordsAtPos(head)
+    if (!bounds.height || (caret && caret.bottom >= bounds.top && caret.top <= bounds.bottom)) return head
+    return view.lineBlockAtHeight(view.scrollDOM.scrollTop + bounds.height / 3).from
+  },
+  highlightMatches(matches: { start: number; end: number }[], index: number) {
+    if (!view) return
+    const length = view.state.doc.length
+    const ranges = matches.flatMap(({ start, end }, i) => start < end && end <= length
+      ? [Decoration.mark({ class: i === index ? 'find-hit current' : 'find-hit' }).range(start, end)] : [])
+    view.dispatch({ effects: setMatches.of(Decoration.set(ranges)) })
+  },
+  goToLine(number: number) {
+    if (!view || !Number.isInteger(number) || number < 1 || number > view.state.doc.lines) return false
+    const anchor = view.state.doc.line(number).from
+    view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: 'center' }) })
+    view.focus()
+    return true
+  },
+  get lineCount() { return view?.state.doc.lines ?? 1 },
   formatClipboardToMarkdown,
   get selectionStart() { return view?.state.selection.main.from ?? 0 },
   get selectionEnd() { return view?.state.selection.main.to ?? 0 },
@@ -424,13 +525,14 @@ defineExpose({
 
 <template>
   <div class="markdown-editor" :data-code-theme="themeMode ?? 'system'" :class="{ 'is-live': live && !fallback, 'is-line-focus': focusMode && !fallback }">
-    <div v-if="!failed" class="editor-edge-navigation" role="group" aria-label="编辑位置跳转">
+    <div v-if="!failed && !focusMode" class="editor-edge-navigation" role="group" aria-label="编辑位置跳转">
       <button type="button" @click="jumpToDocumentEdge('start')">回到顶部</button>
       <button type="button" @click="jumpToDocumentEdge('end')">到文末</button>
     </div>
     <p v-if="fallback" role="alert" class="editor-fallback-notice">{{ failed ? '编辑器加载失败，原文未改变。请复制原文或退出编辑后重试。' : '实时渲染加载失败，已切换到源码编辑；草稿内容未改变。' }}</p>
     <textarea v-if="failed" :value="modelValue" class="editor-fallback-source" readonly aria-label="编辑器加载失败时的原文" />
-    <div class="editor-code-frame">
+    <div class="editor-code-frame" @focusout="leaveEditor" @pointermove="stopTyping" @pointerdown="stopTyping(); revealControls()">
+      <EditorSelectionBar ref="formatBar" @apply="(value, start, end) => replaceSource(value, start, end, true)" />
       <div ref="host" class="editor-code-host" :hidden="failed" @wheel.capture.passive="cancelOutlineJump"
         @pointerdown.capture="cancelOutlineJump" @keydown.capture="cancelOutlineJump" />
       <EditorDirectoryNavigator v-if="activeDirectoryTree && treeAnchorTop !== null"
@@ -457,6 +559,11 @@ defineExpose({
 .editor-edge-navigation button:hover { background: var(--accent-soft); }
 .editor-edge-navigation button:focus-visible { outline: 2px solid var(--accent); }
 .editor-code-frame { position: relative; flex: 1; min-height: 0; display: flex; }
+.is-line-focus .editor-code-frame { margin-top: 34px; }
+.markdown-editor { container-type: inline-size; }
+@container (max-width: 350px) {
+  .editor-edge-navigation:has(+ .editor-code-frame .format-bar.docked:not([hidden])) { visibility: hidden; }
+}
 .editor-code-host { flex: 1; min-width: 0; min-height: 0; }
 .editor-code-host :deep(.cm-code-fold-control),
 .editor-code-host :deep(.cm-code-fold-placeholder) {

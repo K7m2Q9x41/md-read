@@ -5,12 +5,61 @@ import { EditorView } from '@codemirror/view'
 import { StateField } from '@codemirror/state'
 
 vi.mock('../liveMarkdown', () => ({
+  currentCodeFence: () => null,
   liveMarkdown: () => StateField.define({ create() { throw new Error('render failed') }, update(value: null) { return value } }),
 }))
 
 import MarkdownEditor from './MarkdownEditor.vue'
 
 afterEach(() => { vi.restoreAllMocks(); document.body.replaceChildren() })
+
+it('keeps the selected text through successive toolbar actions and dismisses on Escape', async () => {
+  const host = document.body.appendChild(document.createElement('div'))
+  const app = createApp({ render: () => h(MarkdownEditor, {
+    modelValue: '文本', live: false, spellcheck: false, typewriter: false, focusMode: false,
+    resolveUrl: (url: string) => url,
+  }) })
+  const stop = (event: Event) => event.stopImmediatePropagation()
+  document.addEventListener('selectionchange', stop, true)
+  app.mount(host)
+  try {
+    const view = EditorView.findFromDOM(host.querySelector<HTMLElement>('.cm-editor')!)!
+    const bar = host.querySelector<HTMLElement>('.format-bar')!
+    vi.spyOn(bar.parentElement!, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 500, 300))
+    const coords = vi.spyOn(view, 'coordsAtPos').mockReturnValue(new DOMRect(30, 10, 1, 20))
+    view.focus()
+    view.dispatch({ selection: { anchor: 0, head: 2 }, userEvent: 'select' })
+    expect(bar.hidden).toBe(true)
+    for (const label of ['粗体', '斜体']) {
+      await vi.waitFor(() => expect(bar.hidden).toBe(false))
+      expect(bar.style.top).toBe('38px')
+      bar.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.dispatchEvent(new MouseEvent('click', { detail: 1 }))
+      expect(view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)).toBe('文本')
+    }
+    expect(view.state.doc.toString()).toBe('***文本***')
+    await vi.waitFor(() => expect(bar.hidden).toBe(false))
+    Object.defineProperty(bar, 'offsetWidth', { configurable: true, value: 520 })
+    view.scrollDOM.dispatchEvent(new Event('scroll'))
+    await vi.waitFor(() => expect(bar.classList.contains('docked')).toBe(true))
+    coords.mockReturnValue(new DOMRect(30, -50, 1, 20))
+    view.scrollDOM.dispatchEvent(new Event('scroll'))
+    await vi.waitFor(() => expect(bar.hidden).toBe(true))
+    coords.mockReturnValue(new DOMRect(30, 10, 1, 20))
+    Object.defineProperty(bar, 'offsetWidth', { configurable: true, value: 183 })
+    view.scrollDOM.dispatchEvent(new Event('scroll'))
+    await vi.waitFor(() => expect(bar.hidden).toBe(false))
+    expect(bar.classList.contains('docked')).toBe(false)
+    view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(bar.hidden).toBe(true)
+    view.dispatch({ changes: { from: 0, insert: '新' }, userEvent: 'input.type' })
+    expect(view.dom.classList.contains('is-typing')).toBe(true)
+    view.contentDOM.dispatchEvent(new Event('pointermove', { bubbles: true }))
+    expect(view.dom.classList.contains('is-typing')).toBe(false)
+  } finally {
+    app.unmount()
+    document.removeEventListener('selectionchange', stop, true)
+  }
+})
 
 it.each(['editor wheel', 'outside wheel', 'window blur'])('ends an interrupted pointer selection on %s', trigger => {
   const host = document.createElement('div')

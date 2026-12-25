@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, h, ref } from 'vue'
+import { computed, defineAsyncComponent, h, nextTick, ref, watch } from 'vue'
+import { regionAtOffset } from '../editorPosition'
+import { readingMinutes, sourceCharacters } from '../documentStats'
+import AppIcon from './AppIcon.vue'
 import type MarkdownEditorComponent from './MarkdownEditor.vue'
 import ContentSkeleton from './ContentSkeleton.vue'
 import Outline from './Outline.vue'
@@ -23,6 +26,8 @@ const props = defineProps<{
   outlineOpen: boolean
   outlineId?: string
   status?: string
+  saving?: boolean
+  warning?: boolean
   dirty?: boolean
   spellcheck: boolean
   typewriter: boolean
@@ -50,9 +55,70 @@ const emit = defineEmits<{
 }>()
 
 const input = ref<InstanceType<typeof MarkdownEditorComponent>>()
+const selection = ref({ start: 0, end: 0 })
+function trackCaret(position: { offset: number; line: number; column: number }) {
+  selection.value = { start: input.value?.selectionStart ?? position.offset, end: input.value?.selectionEnd ?? position.offset }
+  emit('caret', position)
+}
+const total = computed(() => sourceCharacters(props.previewSource))
+const selected = computed(() => sourceCharacters(source.value.slice(selection.value.start, selection.value.end)))
+const lineInput = ref<HTMLInputElement>()
+const jumping = ref(false)
+const destination = ref(1)
+async function startJump() {
+  destination.value = props.cursor.line
+  jumping.value = true
+  await nextTick()
+  lineInput.value?.select()
+}
+function finishJump(cancel = false) {
+  if (!cancel && !input.value?.goToLine(destination.value)) {
+    lineInput.value?.reportValidity()
+    return
+  }
+  jumping.value = false
+  input.value?.focus()
+}
 const preview = ref<HTMLElement>()
 const previewRegions = computed(() => props.document?.regions ?? [])
 const { virtual, range, syncScroll, scrollToRegion } = useEditorPreviewWindow(preview, previewRegions)
+function previewOffset() {
+  const element = preview.value
+  if (!element) return
+  const top = element.getBoundingClientRect().top
+  const block = Array.from(element.querySelectorAll<HTMLElement>('[data-editor-region-id]'))
+    .find(item => item.getBoundingClientRect().bottom > top + 4)
+  return block && previewRegions.value.find(item => item.id === block.dataset.editorRegionId)?.sourceStart
+}
+function writingOffset() {
+  return (props.mode === 'preview' ? previewOffset() : undefined) ?? writingOffsetFromInput()
+}
+let previewTarget: number | undefined
+let initialPreviewTop: number | undefined
+watch(() => props.mode, (mode, previous) => {
+  if (mode === 'preview' || (mode === 'split' && previous !== 'preview')) {
+    previewTarget = writingOffsetFromInput()
+    initialPreviewTop = undefined
+  } else {
+    previewTarget = undefined
+  }
+  if (previous === 'preview' && preview.value && initialPreviewTop !== undefined &&
+      Math.abs(preview.value.scrollTop - initialPreviewTop) > 4) {
+    const offset = previewOffset()
+    if (offset !== undefined) void nextTick(() => input.value?.setSelectionRange(offset, offset, 'start'))
+  }
+})
+function writingOffsetFromInput() {
+  return input.value?.writingOffset?.() ?? props.cursor.offset
+}
+watch([preview, previewRegions, () => props.mode], async () => {
+  if (!preview.value || previewTarget === undefined || props.document?.source !== source.value) return
+  const target = regionAtOffset(previewRegions.value, previewTarget)
+  if (!target) return
+  previewTarget = undefined
+  await scrollToRegion(target.id)
+  initialPreviewTop = preview.value?.scrollTop
+}, { flush: 'post' })
 const splitRatio = defineModel<number>('splitRatio', { default: 58 })
 const resizing = ref(false)
 
@@ -73,7 +139,7 @@ function editorResizeTrack(handle: HTMLElement) {
   return { width: bounds?.width ?? 0, origin: bounds?.left }
 }
 
-defineExpose({ get input() { return input.value }, scrollToPreviewRegion: scrollToRegion })
+defineExpose({ get input() { return input.value }, scrollToPreviewRegion: scrollToRegion, writingOffset })
 </script>
 
 <template>
@@ -90,7 +156,7 @@ defineExpose({ get input() { return input.value }, scrollToPreviewRegion: scroll
             :spellcheck="spellcheck" :typewriter="typewriter" :focus-mode="focusMode" :theme-mode="themeMode"
             :autofocusing="!stabilizeFocus" :resolve-url="resolveUrl"
             @keydown="emit('keydown', $event)" @paste="emit('paste', $event)" @copy="emit('line-clipboard', $event, false)"
-            @cut="emit('line-clipboard', $event, true)" @caret="emit('caret', $event)" @history="emit('history', $event)"
+            @cut="emit('line-clipboard', $event, true)" @caret="trackCaret" @history="emit('history', $event)"
             @message="emit('message', $event)" @link="emit('link', $event)" @code-language="emit('code-language', $event)"
             @refresh-directory-tree="emit('refresh-directory-tree')" />
           <slot name="input-extras" />
@@ -128,15 +194,45 @@ defineExpose({ get input() { return input.value }, scrollToPreviewRegion: scroll
     </div>
     <div v-if="status !== undefined" class="editor-statusbar">
       <span>{{ mode === 'write' ? '源码写作' : mode === 'rich' ? '所见即所得' : mode === 'preview' ? '阅读预览' : '边写边读' }}</span>
-      <span :class="{ 'editor-dirty': dirty }">{{ status }}</span>
-      <span>Ln {{ cursor.line }}, Col {{ cursor.column }}</span>
+      <span class="save-feedback editor-save-state" role="status" :class="{ saved: !warning && !saving && !dirty, warning }">
+        <i v-if="dirty && !saving && !warning" aria-hidden="true" />
+        <AppIcon v-else :class="{ spinning: saving }" :name="saving ? 'sync' : warning ? 'info' : 'check'" :size="14" />
+        {{ status }}
+      </span>
       <span class="editor-status-spacer" />
-      <span>支持 Markdown / GFM / 数学公式</span>
-      <span>Alt+↑↓ 移动当前段落</span>
+      <div title="按 Markdown 源码统计，不含空白字符，每分钟约 400 字">
+        <template v-if="selected && mode !== 'preview'">已选 {{ selected.toLocaleString() }} 字 / </template>{{ total.toLocaleString() }} 字
+        <span v-if="total && (!selected || mode === 'preview')" class="reading-estimate"> · 约 {{ readingMinutes(total) }} 分钟</span>
+      </div>
+      <template v-if="mode !== 'preview' && !readOnly">
+        <input v-if="jumping" ref="lineInput" v-model.number="destination" type="number" required min="1" :max="input?.lineCount"
+          aria-label="跳转到行" @keydown.enter.prevent.stop="finishJump()" @keydown.esc.stop.prevent="finishJump(true)" @blur="jumping = false" />
+        <button v-else type="button" title="跳转到行" @click="startJump">行 {{ cursor.line }} · 列 {{ cursor.column }}</button>
+      </template>
     </div>
   </div>
 </template>
 
 <style scoped>
+.editor-statusbar { container-type: inline-size; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+@container (max-width: 440px) {
+  .editor-statusbar .reading-estimate, .editor-statusbar > span:first-child { display: none; }
+}
+.save-feedback { display: inline-flex; align-items: center; gap: 5px; }
+.save-feedback i { width: 6px; height: 6px; background: var(--accent); border-radius: 50%; }
+.save-feedback.warning { color: var(--ink); font-weight: 600; }
+.editor-statusbar button, .editor-statusbar input {
+  border: none; padding: 4px 7px; border-radius: 5px; background: transparent; color: inherit; font: inherit;
+}
+.editor-statusbar button { cursor: pointer; }
+.editor-statusbar input { width: 88px; }
+.editor-statusbar button:hover, .editor-statusbar input { background: var(--accent-soft); }
+.editor-statusbar :focus-visible { outline: 2px solid var(--accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .spinning { animation: saving-spin 1s linear infinite; }
+  .saved { animation: saved-feedback 2.2s ease-out; }
+  @keyframes saving-spin { to { transform: rotate(360deg); } }
+  @keyframes saved-feedback { 0%, 85% { color: var(--accent); } }
+}
 .editor-preview.is-virtual > [data-editor-region-id] { display: flow-root; }
 </style>

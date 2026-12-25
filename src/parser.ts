@@ -1,4 +1,5 @@
 import { parseInWorker } from './markdown/parseWorker'
+import { readingMinutes, sourceCharacters } from './documentStats'
 import type { HeadingItem, ReaderDocument, ReaderRegion, ReaderRegionType } from './types'
 import { blockHtmlWithSourceIndent, renderFootnotes, renderVideoNode, withWechatSearchTerms } from './markdown/render'
 import { createRenderContext, nodeText, renderMath, resolveMarkdownReferences, type MarkdownUrlResolver, type MdastNode } from './markdown/shared'
@@ -328,7 +329,7 @@ function renderDocument(path: string, source: string, resolveUrl: MarkdownUrlRes
   }
 
   const title = documentTitle || frontMatterTitle(source) || path.split(/[\\/]/).pop()?.replace(/\.qmd$/i, '').replace(/\.markdown?$/i, '') || '未命名文档'
-  const wordCount = source.replace(/```[\s\S]*?```/g, '').trim().length
+  const wordCount = sourceCharacters(source)
   return {
     id: documentId,
     path,
@@ -336,7 +337,7 @@ function renderDocument(path: string, source: string, resolveUrl: MarkdownUrlRes
     headings,
     regions,
     wordCount,
-    estimatedReadMinutes: Math.max(1, Math.ceil(wordCount / 420)),
+    estimatedReadMinutes: readingMinutes(wordCount),
     sourceHash: hashText(source),
     source,
     updatedAt: Date.now()

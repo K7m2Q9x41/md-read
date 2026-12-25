@@ -64,6 +64,8 @@ describe('ordered list menu action', () => {
 
   it('removes formatting when the selection includes its markers', () => {
     expect(toggleInlineMarkup('**文本**', 0, 6, '**', '**', '粗体')).toEqual({ value: '文本', start: 0, end: 2 })
+    expect(toggleInlineMarkup('**文本**', 2, 4, '*', '*', '斜体')).toEqual({ value: '***文本***', start: 3, end: 5 })
+    expect(toggleInlineMarkup('***文本***', 3, 5, '*', '*', '斜体').value).toBe('**文本**')
   })
 
   it('numbers all selected items consecutively and keeps blank lines empty', () => {

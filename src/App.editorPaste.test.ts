@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { EditorView } from '@codemirror/view'
 import { createPinia } from 'pinia'
 import { afterEach, expect, it, vi } from 'vitest'
-import { createApp } from 'vue'
+import { createApp, nextTick } from 'vue'
 import App from './App.vue'
 import { useReaderStore } from './stores/reader'
 
@@ -22,6 +22,72 @@ afterEach(() => {
   localStorage.clear()
   vi.unstubAllGlobals()
   vi.resetAllMocks()
+})
+
+it('navigates matches without stealing focus, undoes a batch and jumps from the status bar', async () => {
+  document.addEventListener('selectionchange', ignoreSynchronousSelectionChange, true)
+  const pinia = createPinia()
+  const store = useReaderStore(pinia)
+  vi.spyOn(store, 'bootstrap').mockResolvedValue()
+  const source = '春天\n春风\n\n# 标题'
+  await store.addOpenedFiles([{ path: 'find-panel.md', source }], { persist: false })
+  const host = document.body.appendChild(document.createElement('div'))
+  const app = createApp(App).use(pinia)
+  app.mount(host)
+  unmount = () => app.unmount()
+  const button = (text: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === text)!
+  await vi.waitFor(() => expect(button('编辑')).toBeDefined())
+  expect(host.querySelector('.reader-tab-word-count')?.textContent).toContain('7 字')
+  button('编辑').click()
+  await vi.waitFor(() => expect(host.querySelector('.cm-editor')).not.toBeNull())
+  const view = EditorView.findFromDOM(host.querySelector<HTMLElement>('.cm-editor')!)!
+  expect(host.querySelectorAll('.editor-save-state[role=status]')).toHaveLength(1)
+  view.dispatch({ selection: { anchor: 0, head: 2 }, userEvent: 'select' })
+  await nextTick()
+  expect(host.querySelector('.editor-statusbar button')?.textContent).toContain('列 3')
+  view.dispatch({ selection: { anchor: 2, head: 0 }, userEvent: 'select' })
+  await nextTick()
+  expect(host.querySelector('.editor-statusbar button')?.textContent).toContain('列 1')
+  expect(host.querySelector('.editor-statusbar')?.textContent).toContain('已选 2 字')
+  view.dispatch({ selection: { anchor: source.indexOf('#'), head: source.length } })
+  const key = (target: EventTarget, key: string, ctrlKey = false) =>
+    target.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey, bubbles: true, cancelable: true }))
+  async function fill(field: HTMLInputElement, value: string) {
+    field.value = value
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+  }
+  key(window, 'f', true)
+  await nextTick()
+  await nextTick()
+  expect(host.querySelector('.replace-row')).toBeNull()
+  const search = host.querySelector<HTMLInputElement>('.editor-find-row input')!
+  expect(search.value).toBe('标题')
+  await fill(search, '春')
+  expect(host.querySelectorAll('.find-hit')).toHaveLength(2)
+  key(search, 'Enter')
+  await nextTick()
+  expect(document.activeElement).toBe(search)
+  expect(host.querySelectorAll('.find-hit.current')).toHaveLength(1)
+  expect(host.querySelector('.editor-statusbar')?.textContent).toContain('已选 1 字 / 7 字')
+  key(search, 'h', true)
+  await nextTick()
+  await nextTick()
+  await fill(host.querySelector<HTMLInputElement>('.replace-row input')!, '秋')
+  button('全部替换').click()
+  await vi.waitFor(() => expect(button('撤销替换')).toBeDefined())
+  expect(view.state.doc.toString()).toBe('秋天\n秋风\n\n# 标题')
+  button('撤销替换').click()
+  expect(view.state.doc.toString()).toBe(source)
+  key(search, 'Escape')
+  await nextTick()
+  expect(host.querySelector('.find-hit')).toBeNull()
+  host.querySelector<HTMLButtonElement>('.editor-statusbar button')!.click()
+  await nextTick()
+  const line = host.querySelector<HTMLInputElement>('.editor-statusbar input')!
+  await fill(line, '2')
+  key(line, 'Enter')
+  expect(view.state.selection.main.head).toBe(3)
 })
 
 it('drops a browser image after the hit Markdown block and undoes the insertion in one step', async () => {
@@ -53,6 +119,8 @@ it('drops a browser image after the hit Markdown block and undoes the insertion 
   try {
     editor.dispatch({ selection: { anchor: 1 }, userEvent: 'select.keyboard' })
     expect(editor.dom.classList.contains('has-caret-glide')).toBe(true)
+    editor.dispatch({ selection: { anchor: source.indexOf('\n') + 1 }, userEvent: 'select.keyboard' })
+    expect(editor.dom.classList.contains('has-caret-glide')).toBe(false)
     editor.dispatch({ selection: { anchor: 2 }, userEvent: 'select.pointer' })
     expect(editor.dom.classList.contains('has-caret-glide')).toBe(false)
     const drop = new MouseEvent('drop', { bubbles: true, cancelable: true, clientX: 90, clientY: 130 })

@@ -3,7 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import type MarkdownEditor from './MarkdownEditor.vue'
 import DocumentEditorSurface from './DocumentEditorSurface.vue'
 import EditorFindPanel from './EditorFindPanel.vue'
-import { findEditorMatches, replaceEditorMatches } from '../editorFind'
+
 import { useMarkdownPreview } from '../useMarkdownPreview'
 import type { HeadingItem, ReaderDocument, ThemeManifest } from '../types'
 
@@ -16,6 +16,8 @@ const props = defineProps<{
   themeMode?: ThemeManifest['mode']
   autofocusing: boolean
   status?: string
+  saving?: boolean
+  warning?: boolean
   dirty?: boolean
   readOnly?: boolean
   initialMode: 'write' | 'split' | 'rich' | 'preview'
@@ -47,10 +49,7 @@ const findOpen = ref(false)
 const findInput = ref<InstanceType<typeof EditorFindPanel>>()
 const query = ref('')
 const replacement = ref('')
-const matchIndex = ref(-1)
 const options = ref({ caseSensitive: false, regex: false, wholeWord: false })
-const scope = ref<{ start: number; end: number }>()
-const results = computed(() => findEditorMatches(source.value, query.value, { ...options.value, scope: scope.value }))
 const previewResult = useMarkdownPreview(() => ({
   path: props.path, source: previewSource.value, cached: props.readerDocument,
   renderHtml: mode.value === 'split' || mode.value === 'preview',
@@ -62,8 +61,6 @@ watch(source, (value, _, onCleanup) => {
   const timer = window.setTimeout(() => { previewSource.value = value }, 160)
   onCleanup(() => window.clearTimeout(timer))
 })
-watch([query, source, options, scope], () => { matchIndex.value = -1 }, { deep: true })
-
 function changeMode(next: typeof mode.value) {
   if (next === 'preview') findOpen.value = false
   previewSource.value = source.value
@@ -73,53 +70,19 @@ function changeMode(next: typeof mode.value) {
 
 function toggleMode() { changeMode(mode.value === 'rich' ? 'write' : 'rich') }
 
-function showFind() {
+function showFind(expanded = false) {
+  if (mode.value === 'preview') changeMode('rich')
   if (!findOpen.value && editor.value) {
-    const { selectionStart: start, selectionEnd: end } = editor.value
-    if (start !== end) query.value = source.value.slice(start, end)
+    const selected = editor.value.selectionForFind()
+    if (selected && !selected.includes('\n')) query.value = selected
   }
   findOpen.value = true
-  void nextTick(() => { findInput.value?.focus(); findInput.value?.select() })
+  void nextTick(() => { findInput.value?.open(expanded) })
 }
 
 function closeFind() {
   findOpen.value = false
   editor.value?.focus()
-}
-
-function toggleFindScope() {
-  if (scope.value) { scope.value = undefined; return }
-  if (!editor.value) return
-  const { selectionStart: start, selectionEnd: end } = editor.value
-  if (start !== end) scope.value = { start, end }
-  else emit('message', '请先选中要查找的范围')
-}
-
-function moveToMatch(direction: number) {
-  const { matches } = results.value
-  if (!matches.length) return
-  const start = matchIndex.value === -1 && direction < 0 ? 0 : matchIndex.value
-  matchIndex.value = (start + direction + matches.length) % matches.length
-  const match = matches[matchIndex.value]
-  editor.value?.setSelectionRange(match.start, match.end, 'center')
-}
-
-function replace(all: boolean) {
-  const { matches } = results.value
-  if (!matches.length || !editor.value) return
-  const active = matches[Math.max(0, matchIndex.value)]
-  if (!active) return
-  const updated = replaceEditorMatches(source.value, all ? matches : [active], replacement.value, options.value.regex)
-  if (scope.value) scope.value = { ...scope.value, end: scope.value.end + updated.delta }
-  const caret = all ? matches[0].start : active.end + updated.delta
-  editor.value.replaceSource(updated.value, caret)
-  editor.value.focus()
-  if (!all) void nextTick(() => {
-    const next = results.value.matches.findIndex(match => match.start >= caret)
-    matchIndex.value = next >= 0 ? next : results.value.matches.length ? 0 : -1
-    const match = results.value.matches[matchIndex.value]
-    if (match) editor.value?.setSelectionRange(match.start, match.end, 'center')
-  })
 }
 
 function jump(heading: HeadingItem) {
@@ -133,9 +96,11 @@ function jump(heading: HeadingItem) {
 
 function onKeydown(event: KeyboardEvent) {
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
-  event.stopPropagation()
   const key = event.key.toLowerCase()
   const mod = event.ctrlKey || event.metaKey
+  if (!(mod && !event.shiftKey && ['s', 'f', 'h'].includes(key)) && !(mod && event.shiftKey && event.code === 'Digit1')
+    && !(findOpen.value && ['escape', 'f3'].includes(key))) return
+  event.stopPropagation()
   if (mod && key === 's') { event.preventDefault(); emit('save'); return }
   if (mod && event.shiftKey && event.code === 'Digit1') {
     event.preventDefault()
@@ -146,10 +111,10 @@ function onKeydown(event: KeyboardEvent) {
     event.preventDefault()
     closeFind()
   }
-  if (findOpen.value && key === 'f3') { event.preventDefault(); moveToMatch(event.shiftKey ? -1 : 1) }
+  if (findOpen.value && key === 'f3') { event.preventDefault(); findInput.value?.navigate(event.shiftKey ? -1 : 1) }
   if (mod && !event.shiftKey && (key === 'f' || key === 'h')) {
     event.preventDefault()
-    showFind()
+    showFind(key === 'h')
   }
 }
 
@@ -164,8 +129,8 @@ defineExpose({
 </script>
 
 <template>
-  <DocumentEditorSurface ref="surface" v-model="source" :mode="mode" :document="preview" :preview-source="previewSource"
-    :cursor="cursor" :outline-open="outlineOpen" :status="status" :dirty="dirty" :read-only="readOnly"
+  <DocumentEditorSurface ref="surface" @keydown.capture="onKeydown" v-model="source" :mode="mode" :document="preview" :preview-source="previewSource"
+    :cursor="cursor" :outline-open="outlineOpen" :status="status" :saving="saving" :warning="warning" :dirty="dirty" :read-only="readOnly"
     :spellcheck="spellcheck" :typewriter="typewriter" :focus-mode="focusMode" :theme-mode="themeMode"
     :stabilize-focus="!autofocusing" :resolve-url="resolveUrl"
     @show-source="changeMode('split')" @jump="jump"
@@ -177,8 +142,7 @@ defineExpose({
     <template #before-workspace>
       <slot name="before-workspace" />
       <EditorFindPanel v-if="findOpen" ref="findInput" v-model:query="query" v-model:replacement="replacement" v-model:options="options"
-        :index="matchIndex" :count="results.matches.length" :error="results.error" :scoped="!!scope"
-        @close="closeFind" @navigate="moveToMatch" @replace="replace" @toggle-scope="toggleFindScope" />
+        :source="source" :editor="editor" @close="closeFind" />
     </template>
   </DocumentEditorSurface>
 </template>

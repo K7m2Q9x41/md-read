@@ -10,11 +10,14 @@ export function isTopLevelParagraph(tree: Tree, start: number, end: number) {
 }
 
 export function toggleInlineMarkup(value: string, start: number, end: number, before: string, after: string, placeholder: string) {
-  if (start >= before.length && value.slice(start - before.length, start) === before && value.slice(end, end + after.length) === after) {
+  const boldOnly = (left: number, right: number) => before === '*' && after === '*' &&
+    value.slice(left - 2, left) === '**' && value.slice(right, right + 2) === '**' &&
+    !(value[left - 3] === '*' && value[right + 2] === '*')
+  if (start >= before.length && value.slice(start - before.length, start) === before && value.slice(end, end + after.length) === after && !boldOnly(start, end)) {
     return { value: value.slice(0, start - before.length) + value.slice(start, end) + value.slice(end + after.length), start: start - before.length, end: end - before.length }
   }
   const selected = value.slice(start, end) || placeholder
-  if (selected.startsWith(before) && selected.endsWith(after) && selected.length >= before.length + after.length) {
+  if (selected.startsWith(before) && selected.endsWith(after) && selected.length >= before.length + after.length && !boldOnly(start + 2, end - 2)) {
     const content = selected.slice(before.length, -after.length)
     return { value: value.slice(0, start) + content + value.slice(end), start, end: start + content.length }
   }

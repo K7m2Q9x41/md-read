@@ -70,6 +70,7 @@ import type { Annotation, InkMark, HeadingItem, ReaderDocument, ReaderRegion } f
 import { escapeHtml, isQuarkImageUrl } from './markdown/shared'
 import { makeImplicitMarkdownHeadingsExplicit, parseMarkdown } from './parser'
 import { getDocumentStatistics } from './documentStats'
+import { mapDraftOffset, regionAtOffset } from './editorPosition'
 import { buildRegionLayout, findVirtualIndex, includeImagePartners, virtualRegionThreshold } from './readerRegionLayout'
 import { createReaderOutlineNavigation, readerOutlineTopMargin } from './readerOutlineNavigation'
 import { markdownToTree } from './asciiDiagram'
@@ -79,7 +80,7 @@ import { formatClipboardImage, formatClipboardJson, isWordClipboardHtml, normali
 import { matchQuickOpen } from './quickOpen'
 import { indentSelection, codeIndentInsertion, isFenceBacktickInput, preserveLineEndings, selectedLineRange, removeSelectedLines, toggleHeadingLines, toggleInlineMarkup, toggleLineFormat, type EditorLineFormat } from './editorInput'
 import { createEditorHistory, recordEditorHistory, stepEditorHistory } from './editorHistory'
-import { findEditorMatches, replaceEditorMatches } from './editorFind'
+
 import { parseEditableTable, serializeEditableTable, moveTableRow, moveTableColumn, deleteTableRow, deleteTableColumn, pasteTableCells, type TableAlignment } from './tableEditing'
 import { sortFileTreeEntries, type FileTreeSortMode } from './fileTreeSort'
 import { directoryFiles } from './directoryFiles'
@@ -596,21 +597,20 @@ const editorFindOpen = ref(false)
 const editorFindQuery = ref('')
 const editorFindReplacement = ref('')
 const editorFindInput = ref<InstanceType<typeof EditorFindPanel> | null>(null)
-const editorFindIndex = ref(-1)
 const editorFindOptions = ref({ caseSensitive: false, wholeWord: false, regex: false })
-const editorFindScope = ref<{ start: number; end: number } | undefined>()
-let editorFindReplacing = false
-const editorFindResult = computed(() => findEditorMatches(editorSource.value, editorFindQuery.value, { ...editorFindOptions.value, scope: editorFindScope.value }))
 const editorSource = ref('')
 const editorPreviewSource = ref('')
 const primaryEditorSurface = ref<InstanceType<typeof EditorSurface>>()
 const editorTextarea = computed(() => primaryEditorSurface.value?.input ?? null)
 let pendingEditorHeading: HeadingItem | null = null
+let pendingWritingOffset: number | undefined
 const editorSyntaxGuideOpen = ref(false)
 watch(editorOpen, open => { if (!open) editorSyntaxGuideOpen.value = false })
 const editorUndoAvailable = ref(false)
 const editorRedoAvailable = ref(false)
 const editorFocusMode = ref(localStorage.getItem('moyue:editor-focus') === 'true')
+const quietWriting = ref(localStorage.getItem('moyue:quiet-writing') !== 'false')
+watch(quietWriting, value => localStorage.setItem('moyue:quiet-writing', String(value)))
 
 
 const savedEditorMode = localStorage.getItem('moyue:editor-mode')
@@ -1940,6 +1940,11 @@ async function openEditor() {
   backedUpSource.value = recovered?.source
   saveIssue.value = undefined
   editorBackupError.value = ''
+  const viewport = readerViewport.value
+  const readingId = viewport && viewport.scrollTop > 0 && ['markdown', 'split'].includes(readerDisplayMode.value)
+    ? regionAtScrollPosition(viewport, document.id) : undefined
+  const readingRegion = readingId ? readingRegionsById.value.get(readingId) : undefined
+  pendingWritingOffset = readingRegion ? mapDraftOffset(document.source, editorSource.value, readingRegion.sourceStart) : undefined
   editorCursor.value = { line: 1, column: 1 }
   editorCursorOffset.value = 0
   editorOpen.value = true
@@ -2045,6 +2050,7 @@ async function closeEditor() {
     editorOpen.value = false
     imageDownloadPendingSave.value = false
     pendingEditorHeading = null
+    pendingWritingOffset = undefined
     editorFindOpen.value = false
     editorContextMenu.value = null
     clearEditorInlineAssets()
@@ -2089,8 +2095,19 @@ function toggleMenuOutline() {
   else editorOutlineOpen.value = !editorOutlineOpen.value
 }
 
-function closeMenuEditor() {
-  return comparisonMenuActive.value ? closeComparisonEditor() : closeEditor()
+async function closeMenuEditor() {
+  if (comparisonMenuActive.value) return closeComparisonEditor()
+  const id = editorDocumentId.value
+  const offset = primaryEditorSurface.value?.writingOffset()
+  const source = editorSource.value
+  if (!await closeEditor()) return false
+  await nextTick()
+  const document = store.currentDocument
+  if (document && document.id === id && !editorOpen.value && offset !== undefined && ['markdown', 'split'].includes(readerDisplayMode.value)) {
+    const region = regionAtOffset(document.regions, mapDraftOffset(source, document.source, offset))
+    if (region) await scrollToHeading(region.id, false, true)
+  }
+  return true
 }
 
 
@@ -2168,61 +2185,20 @@ async function saveEditorCopy() {
 
 function mountRichEditor() { editorTextarea.value?.focus() }
 
-function openEditorFind() {
+function openEditorFind(expanded = false) {
   if (editorMode.value === 'preview') setEditorMode('rich')
   const element = editorTextarea.value
-  if (element && element.selectionStart !== element.selectionEnd) {
-    const selected = editorSource.value.slice(element.selectionStart, element.selectionEnd)
+  if (!editorFindOpen.value && element && element.selectionStart !== element.selectionEnd) {
+    const selected = element.selectionForFind()
     if (!selected.includes('\n')) editorFindQuery.value = selected
   }
-  editorFindScope.value = undefined
-  editorFindIndex.value = -1
   editorFindOpen.value = true
-  void nextTick(() => { editorFindInput.value?.focus(); editorFindInput.value?.select() })
+  void nextTick(() => { editorFindInput.value?.open(expanded) })
 }
 
 function closeEditorFind() {
   editorFindOpen.value = false
   void nextTick(() => editorTextarea.value?.focus())
-}
-
-function toggleEditorFindScope() {
-  if (editorFindScope.value) { editorFindScope.value = undefined; return }
-  const element = editorTextarea.value
-  if (!element || element.selectionStart === element.selectionEnd) { notify('先在源码中选中要查找的范围'); return }
-  editorFindScope.value = { start: element.selectionStart, end: element.selectionEnd }
-}
-
-function navigateEditorFind(direction: -1 | 1) {
-  const matches = editorFindResult.value.matches
-  if (!matches.length) return
-  const index = editorFindIndex.value
-  editorFindIndex.value = index < 0 ? (direction === 1 ? 0 : matches.length - 1) : (index + direction + matches.length) % matches.length
-  const match = matches[editorFindIndex.value]
-  applyEditorChange(editorSource.value, match.start, match.end)
-
-}
-
-function replaceEditorFind(all: boolean) {
-  const matches = editorFindResult.value.matches
-  if (editorFindResult.value.error || !matches.length) return
-  const index = editorFindIndex.value < 0 ? 0 : editorFindIndex.value
-  const selected = all ? matches : [matches[index]]
-  if (!selected[0]) return
-  const result = replaceEditorMatches(editorSource.value, selected, editorFindReplacement.value, editorFindOptions.value.regex)
-  if (editorFindScope.value) editorFindScope.value = { ...editorFindScope.value, end: editorFindScope.value.end + result.delta }
-  const caret = all ? selected[0].start : selected[0].end + result.delta
-  editorFindReplacing = true
-  try { applyEditorChange(result.value, caret) }
-  finally { editorFindReplacing = false }
-  editorFindIndex.value = -1
-  if (!all) void nextTick(() => {
-    const next = editorFindResult.value.matches.findIndex((match) => match.start >= caret)
-    editorFindIndex.value = next >= 0 ? next : editorFindResult.value.matches.length ? 0 : -1
-    const match = editorFindResult.value.matches[editorFindIndex.value]
-    if (match) applyEditorChange(editorSource.value, match.start, match.end)
-  })
-  notify(`已替换 ${selected.length} 处，可用 Ctrl/Cmd+Z 撤销`)
 }
 
 function toggleTypewriterMode() {
@@ -2317,7 +2293,7 @@ async function persistEditorChanges(document: ReaderDocument, sourceToSave: stri
         if (removed < assets.length) { notify('已保存，仍被引用的图片已保留'); return true }
       } catch { notify('已保存，部分旧图片未清理'); return true }
     }
-    if (editorDocumentId.value === documentId && !editorDirty.value) notify('Markdown 已保存')
+    if (editorDocumentId.value === documentId && !editorDirty.value && (editorFocusMode.value || !editorStatusbarVisible.value)) notify('Markdown 已保存')
     return true
   } catch (error) {
     if (editorDocumentId.value === documentId) {
@@ -5906,7 +5882,11 @@ onUnmounted(() => {
 })
 watch(editorSource, scheduleEditorDraft, { flush: 'sync' })
 watch(editorTextarea, editor => {
-  if (editor && pendingEditorHeading) void jumpToEditorHeading(pendingEditorHeading)
+  if (!editor) return
+  const offset = pendingWritingOffset
+  pendingWritingOffset = undefined
+  if (pendingEditorHeading) void jumpToEditorHeading(pendingEditorHeading)
+  else if (offset !== undefined) editor.setSelectionRange(offset, offset, 'center')
 })
 watch([editorSource, editorOpen, editorMode], ([source, open, mode], [, wasOpen, previousMode], onCleanup) => {
   if (!open || !wasOpen || mode !== previousMode) {
@@ -5930,11 +5910,6 @@ watch(tableEditorState, (value, oldValue) => {
   tableEditorHistoryGroup = ''
 })
 watch([quickOpenQuery, quickOpenResults], () => { quickOpenIndex.value = 0 })
-watch([editorFindQuery, editorFindOptions, editorFindScope], () => { editorFindIndex.value = -1 }, { deep: true })
-watch(editorSource, () => {
-  editorFindIndex.value = -1
-  if (!editorFindReplacing) editorFindScope.value = undefined
-}, { flush: 'sync' })
 watch(query, () => {
   searchIndex.value = 0
   if (searchTimer !== null) window.clearTimeout(searchTimer)
@@ -6121,10 +6096,10 @@ function onKeydown(event: KeyboardEvent) {
     if (event.shiftKey && event.key === 'F12') { event.preventDefault(); void toggleEditorDevtools(); return }
     if ((event.ctrlKey || event.metaKey) && ['f', 'h'].includes(event.key.toLowerCase())) {
       event.preventDefault()
-      openEditorFind()
+      openEditorFind(event.key.toLowerCase() === 'h')
       return
     }
-    if (editorFindOpen.value && event.key === 'F3') { event.preventDefault(); navigateEditorFind(event.shiftKey ? -1 : 1); return }
+    if (editorFindOpen.value && event.key === 'F3') { event.preventDefault(); editorFindInput.value?.navigate(event.shiftKey ? -1 : 1); return }
     if (editorFindOpen.value && event.key === 'Escape') { event.preventDefault(); closeEditorFind(); return }
     const inEditorText = event.target instanceof HTMLElement && Boolean(event.target.closest('.cm-content')) && !event.target.closest('textarea, input, button')
     if (inEditorText && (event.ctrlKey || event.metaKey)) {
@@ -7187,7 +7162,7 @@ async function deleteViewerDiagram() {
     notify('图表已删除')
   } catch (error) { notify(error instanceof Error ? error.message : '删除图表失败') }
 }
-async function scrollToHeading(regionId: string, fromOutline = false) {
+async function scrollToHeading(regionId: string, fromOutline = false, instant = false) {
   cancelReaderHighlight()
   readerOutlineNavigation.clear()
   if (readerDisplayMode.value === 'html') {
@@ -7252,7 +7227,7 @@ async function scrollToHeading(regionId: string, fromOutline = false) {
   // Put the reading line inside the block so pixel rounding cannot select its predecessor.
   const inset = focusCentered.value ? Math.min(targetRect.height, viewport.clientHeight) / 2 : Math.min(4, targetRect.height / 2)
   const top = viewport.scrollTop + targetRect.top - viewport.getBoundingClientRect().top - alignmentOffset + inset
-  viewport.scrollTo({ top: Math.min(maxScroll, Math.max(0, top)), behavior: citationVisit.value || virtualized || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
+  viewport.scrollTo({ top: Math.min(maxScroll, Math.max(0, top)), behavior: instant || citationVisit.value || virtualized || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
 }
 function onReaderHtmlLoad() {
   const pending = pendingHtmlHeading
@@ -7895,7 +7870,7 @@ const editorMenusBindings = {
   imageManagerOpen, organizeEditorMedia, lastMediaAction, undoLastMediaAction, store,
   outlinePanelCollapsed, toggleEditorSidebar, menuOutlineOpen, toggleMenuOutline, leftPanelTab,
   fileBrowserMode, openEditorFilePanel, openSearch, setMenuEditorMode, toggleTypewriterMode,
-  editorStatusbarVisible, editorToolbarVisible, openWordCount, requestFullscreen,
+  editorStatusbarVisible, editorToolbarVisible, quietWriting, openWordCount, requestFullscreen,
   editorAlwaysOnTop, isTauriRuntime, toggleEditorAlwaysOnTop, toggleEditorDevtools,
   resetEditorZoom, changeReaderZoom, switchDocument,
 }
@@ -8280,7 +8255,8 @@ export type SettingsBindings = typeof settingsBindings
               label="当前文档大纲" @jump="heading => scrollToHeading(heading.regionId, true)" />
             </template>
           </aside>
-          <div class="reader-main-column" :class="{ 'has-document-editor': editorOpen || comparisonDraft }">
+          <div class="reader-main-column" :class="{ 'has-document-editor': editorOpen || comparisonDraft,
+            'auto-quiet': quietWriting && !menuSaveWarning && !editorSaving && !comparisonDraft?.saving && !editorFindOpen }">
           <EditorMenus v-if="editorOpen || comparisonDraft" :bindings="editorMenusBindings" />
           <MarkdownSyntaxGuide v-if="(editorOpen || comparisonDraft) && editorSyntaxGuideOpen" :can-insert="menuEditorMode !== 'preview' && !!(comparisonMenuActive ? comparisonSurface?.input : editorTextarea)" :copy="writeTextToClipboard" @close="editorSyntaxGuideOpen = false" @insert="insertFromSyntaxGuide" />
           <div v-if="(editorOpen || comparisonDraft) && (editorToolbarVisible || editorFocusMode)" class="editor-document-actions" role="group" aria-label="编辑文档操作">
@@ -8290,7 +8266,7 @@ export type SettingsBindings = typeof settingsBindings
             <Button v-if="!editorFocusMode && menuHasOutline" type="secondary" :aria-expanded="menuOutlineOpen" :aria-controls="comparisonMenuActive ? undefined : 'editor-draft-outline'" @click="toggleMenuOutline"><template #icon><AppIcon name="reader" :size="16" /></template>{{ menuOutlineOpen ? '隐藏大纲' : '显示大纲' }}</Button>
             <Button type="secondary" aria-label="专注写作" aria-keyshortcuts="F8" title="专注写作（F8）" :aria-pressed="editorFocusMode" @click="editorFocusMode = !editorFocusMode">{{ editorFocusMode ? '退出专注' : '专注写作' }}</Button>
             <Button v-if="editorFocusMode" type="primary" :disabled="comparisonMenuActive ? !comparisonDirty || !!comparisonDraft?.saving : !editorDirty || editorSaving" @click="comparisonMenuActive ? saveComparisonEditor() : saveEditor()">保存</Button>
-            <span class="editor-save-state" role="status">
+            <span v-if="!editorStatusbarVisible || editorFocusMode" class="editor-save-state" role="status">
               <AppIcon :name="menuSaveWarning ? 'info' : (comparisonMenuActive ? !!comparisonDraft?.saving : editorSaving) ? 'sync' : (comparisonMenuActive ? comparisonDirty : editorDirty) ? 'edit' : 'check'" :size="14" />
               {{ comparisonMenuActive ? comparisonStatus : editorStatus }}
             </span>
@@ -8337,7 +8313,7 @@ export type SettingsBindings = typeof settingsBindings
                 :mode="editorMode" :document="editorPreviewDocument" :preview-source="editorPreviewSource" :preview-failed="editorPreviewResult.failed"
                 :cursor="{ ...editorCursor, offset: editorCursorOffset }" :outline-open="editorOutlineOpen" outline-id="editor-draft-outline"
                 :status="editorStatusbarVisible && !editorFocusMode ? editorStatus : undefined"
-                :dirty="editorDirty" :read-only="filesystemMovingSource === filePathKey(editorDocumentPath)" :course-outline="editorCourseOutline"
+                :saving="editorSaving" :warning="!!(visibleSaveIssue || editorConflict || editorBackupError)" :dirty="editorDirty" :read-only="filesystemMovingSource === filePathKey(editorDocumentPath)" :course-outline="editorCourseOutline"
                 :spellcheck="advancedSettings.spellcheck" :typewriter="advancedSettings.typewriterMode" :focus-mode="editorFocusMode"
                 :theme-mode="store.activeTheme?.manifest.mode" :resolve-url="url => resolveEditorAssetUrl(editorDocumentPath, url)"
                 @show-source="setEditorMode('split')" @jump="jumpToEditorHeading" @contextmenu="openEditorContextMenu"
@@ -8351,8 +8327,8 @@ export type SettingsBindings = typeof settingsBindings
                     <template #action><Button v-if="editorConflict" size="small" @click="showConflict()">查看差异</Button> <Button size="small" @click="saveEditorCopy">另存草稿副本</Button></template>
                   </Alert>
                   <EditorFindPanel v-if="editorFindOpen" ref="editorFindInput" v-model:query="editorFindQuery" v-model:replacement="editorFindReplacement"
-                    v-model:options="editorFindOptions" :index="editorFindIndex" :count="editorFindResult.matches.length" :error="editorFindResult.error" :scoped="!!editorFindScope"
-                    @close="closeEditorFind" @navigate="navigateEditorFind" @replace="replaceEditorFind" @toggle-scope="toggleEditorFindScope" />
+                    v-model:options="editorFindOptions" :editor="editorTextarea" :source="editorSource"
+                    @close="closeEditorFind" />
                 </template>
                 <template #input-extras>
                     <div v-if="editorEmojiSuggestions.length" class="editor-emoji-menu" role="listbox" aria-label="Emoji 建议"><button v-for="emoji in editorEmojiSuggestions" :key="emoji.code" type="button" @click="insertEditorEmoji(emoji.value)"><span>{{ emoji.value }}</span>:{{ emoji.code }}:</button></div>
@@ -8409,7 +8385,7 @@ export type SettingsBindings = typeof settingsBindings
                 <template v-if="comparisonDraft?.document.id === document.id">
                   <ComparisonDocumentEditor :key="document.id" ref="comparisonSurface" v-model="comparisonDraft.source" :path="document.path" :reader-document="document" :autofocusing="comparisonAutofocus"
                     :initial-mode="editorMode" :spellcheck="advancedSettings.spellcheck" :typewriter="advancedSettings.typewriterMode" :focus-mode="editorFocusMode"
-                    :status="editorStatusbarVisible && !editorFocusMode ? comparisonStatus : undefined" :dirty="comparisonDirty" :read-only="filesystemMovingSource === filePathKey(document.path)"
+                    :status="editorStatusbarVisible && !editorFocusMode ? comparisonStatus : undefined" :saving="!!comparisonDraft?.saving" :warning="!!(comparisonDraft?.saveError || comparisonDraft?.backupError || comparisonDraft?.conflict)" :dirty="comparisonDirty" :read-only="filesystemMovingSource === filePathKey(document.path)"
                     :theme-mode="store.activeTheme?.manifest.mode" :outline-open="comparisonEditorOutlineOpen" :resolve-url="url => resolveMarkdownAssetUrl(document.path, url, store.getDocumentAssets(document.id))"
                     @save="saveComparisonEditor" @keydown="onEditorKeydown" @paste="onEditorPaste" @line-clipboard="onEditorLineClipboard" @editor-context="openEditorContextMenu"
                     @message="notify" @link="openExternalLink($event, document)" @open-image="openDocumentImage($event, document.id)" @toggle-outline="comparisonEditorOutlineOpen = $event"

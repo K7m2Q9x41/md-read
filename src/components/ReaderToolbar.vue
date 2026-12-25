@@ -1,5 +1,6 @@
 <script lang="ts">
-import { defineComponent, type PropType } from 'vue'
+import { computed, defineComponent, type PropType } from 'vue'
+import { sourceCharacters } from '../documentStats'
 import type { ReaderToolbarBindings } from '../App.vue'
 import LiquidTab from './LiquidTab.vue'
 import AppIcon from './AppIcon.vue'
@@ -19,7 +20,9 @@ export default defineComponent({
     bindings: { type: Object as PropType<ReaderToolbarBindings>, required: true },
   },
   setup(props) {
-    return props.bindings
+    // Previously saved documents may still carry the old whitespace-inclusive count.
+    const characterCount = computed(() => sourceCharacters(props.bindings.store.currentDocument?.source ?? ''))
+    return { ...props.bindings, characterCount }
   },
 })
 </script>
@@ -56,7 +59,7 @@ export default defineComponent({
           </button>
         </div>
         <div class="reader-tab-status" :data-tone="readerTabStatus.tone">
-          <small v-if="store.currentDocument" class="reader-tab-word-count">{{ store.currentDocument.wordCount.toLocaleString('zh-CN') }} 字</small>
+          <small v-if="store.currentDocument" class="reader-tab-word-count" title="Markdown 源码字数，不含空白字符">{{ characterCount.toLocaleString('zh-CN') }} 字</small>
           <span role="status">
             <AppIcon :name="readerTabStatus.icon" :size="14" />
             {{ readerTabStatus.label }}
