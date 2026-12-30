@@ -36,6 +36,7 @@ const emit = defineEmits<{
   message: [text: string]
   link: [url: string]
   'code-language': [language: string]
+  'insert-dialog': [kind: 'table' | 'image', input: EditorInput]
   'open-image': [image: HTMLImageElement]
   'toggle-outline': [open: boolean]
 }>()
@@ -130,6 +131,7 @@ defineExpose({
 
 <template>
   <DocumentEditorSurface ref="surface" @keydown.capture="onKeydown" v-model="source" :mode="mode" :document="preview" :preview-source="previewSource"
+    :position-key="path" @insert-dialog="editor && emit('insert-dialog', $event, editor)"
     :cursor="cursor" :outline-open="outlineOpen" :status="status" :saving="saving" :warning="warning" :dirty="dirty" :read-only="readOnly"
     :spellcheck="spellcheck" :typewriter="typewriter" :focus-mode="focusMode" :theme-mode="themeMode"
     :stabilize-focus="!autofocusing" :resolve-url="resolveUrl"

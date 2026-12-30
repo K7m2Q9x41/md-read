@@ -1,7 +1,9 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createApp, h, nextTick } from 'vue'
+import { createApp, h, nextTick, ref } from 'vue'
 import { EditorView } from '@codemirror/view'
+import { undo } from '@codemirror/commands'
+import { writingPosition } from '../editorPosition'
 import { StateField } from '@codemirror/state'
 
 vi.mock('../liveMarkdown', () => ({
@@ -12,6 +14,72 @@ vi.mock('../liveMarkdown', () => ({
 import MarkdownEditor from './MarkdownEditor.vue'
 
 afterEach(() => { vi.restoreAllMocks(); document.body.replaceChildren() })
+
+it('opens quick insert on a standalone slash and preserves literal paths', async () => {
+  const host = document.body.appendChild(document.createElement('div'))
+  const dialog = vi.fn()
+  const app = createApp({ render: () => h(MarkdownEditor, {
+    modelValue: '', live: false, spellcheck: false, typewriter: false, focusMode: false,
+    resolveUrl: (url: string) => url, onInsertDialog: dialog,
+  }) })
+  app.mount(host)
+  try {
+    const view = EditorView.findFromDOM(host.querySelector<HTMLElement>('.cm-editor')!)!
+    const key = (key: string) => view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+    const type = (insert: string) => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert },
+      selection: { anchor: insert.length }, userEvent: 'input.type' })
+    view.focus()
+    type('/')
+    await vi.waitFor(() => expect(host.querySelector('.cm-tooltip-autocomplete')?.textContent).toContain('代码块'))
+    key('Enter')
+    expect(view.state.doc.toString()).toBe('# ')
+    expect(undo(view)).toBe(true)
+    expect(view.state.doc.toString()).toBe('/')
+    type('')
+    type('/')
+    await vi.waitFor(() => expect(host.querySelector('.cm-tooltip-autocomplete')).toBeTruthy())
+    key('ArrowDown')
+    key('ArrowDown')
+    key('Enter')
+    expect(dialog).toHaveBeenCalledWith('image')
+    expect(view.state.doc.toString()).toBe('')
+    type('/home/')
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(host.querySelector('.cm-tooltip-autocomplete')).toBeNull()
+    type('```js\n/')
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(host.querySelector('.cm-tooltip-autocomplete')).toBeNull()
+  } finally { app.unmount() }
+})
+
+it('restores caret and scroll for the same document only', () => {
+  const host = document.body.appendChild(document.createElement('div'))
+  function mount(positionKey: string) {
+    const app = createApp({ render: () => h(MarkdownEditor, {
+      modelValue: '段落\n'.repeat(100), positionKey, live: false, spellcheck: false, typewriter: false,
+      focusMode: false, resolveUrl: (url: string) => url,
+    }) })
+    app.mount(host)
+    const view = EditorView.findFromDOM(host.querySelector<HTMLElement>('.cm-editor')!)!
+    Object.defineProperty(view.scrollDOM, 'clientHeight', { value: 300 })
+    return { app, view }
+  }
+  const first = mount('one.md')
+  first.view.dispatch({ selection: { anchor: 88 } })
+  first.view.scrollDOM.scrollTop = 460
+  first.app.unmount()
+  expect(writingPosition('one.md', 300)?.viewport?.top).toBe(460)
+  expect(writingPosition('one.md', 15)).toEqual({ offset: 15, viewport: undefined })
+  const second = mount('two.md')
+  expect(second.view.state.selection.main.head).toBe(0)
+  second.app.unmount()
+  const scroll = vi.spyOn(EditorView, 'scrollIntoView')
+  const restored = mount('one.md')
+  expect(restored.view.state.selection.main.head).toBe(88)
+  expect(scroll).toHaveBeenCalledWith(expect.any(Number), { y: 'start', yMargin: expect.any(Number) })
+  restored.app.unmount()
+  localStorage.removeItem('moyue:writing-positions')
+})
 
 it('keeps the selected text through successive toolbar actions and dismisses on Escape', async () => {
   const host = document.body.appendChild(document.createElement('div'))
@@ -29,6 +97,8 @@ it('keeps the selected text through successive toolbar actions and dismisses on 
     const coords = vi.spyOn(view, 'coordsAtPos').mockReturnValue(new DOMRect(30, 10, 1, 20))
     view.focus()
     view.dispatch({ selection: { anchor: 0, head: 2 }, userEvent: 'select' })
+    expect(host.querySelector('.cm-selectionLayer')).toBeNull()
+    expect(window.getSelection()?.toString()).toBe('文本')
     expect(bar.hidden).toBe(true)
     for (const label of ['粗体', '斜体']) {
       await vi.waitFor(() => expect(bar.hidden).toBe(false))
@@ -49,6 +119,13 @@ it('keeps the selected text through successive toolbar actions and dismisses on 
     view.scrollDOM.dispatchEvent(new Event('scroll'))
     await vi.waitFor(() => expect(bar.hidden).toBe(false))
     expect(bar.classList.contains('docked')).toBe(false)
+    const buttons = bar.querySelectorAll('button')
+    buttons[0].focus()
+    buttons[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+    expect(document.activeElement).toBe(buttons[buttons.length - 1])
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }))
+    expect(document.activeElement).toBe(buttons[0])
+    view.focus()
     view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     expect(bar.hidden).toBe(true)
     view.dispatch({ changes: { from: 0, insert: '新' }, userEvent: 'input.type' })
@@ -79,7 +156,8 @@ it.each(['editor wheel', 'outside wheel', 'window blur'])('ends an interrupted p
     Object.defineProperties(scroller, { clientHeight: { value: 600 }, scrollHeight: { value: 1800 } })
     scroller.getBoundingClientRect = () => new DOMRect(0, 0, 900, 600)
     scroller.scrollTop = 600
-    view.dispatch({ selection: { anchor: 1, head: 4 } })
+    view.dispatch({ selection: { anchor: 1, head: 4 }, userEvent: 'select.pointer' })
+    expect(view.dom.classList.contains('has-text-selection')).toBe(true)
     content.addEventListener('mousedown', event => event.stopImmediatePropagation(), { capture: true, once: true })
     const release = vi.fn(() => view.dispatch({ selection: { anchor: 2 }, userEvent: 'select.pointer' }))
     document.addEventListener('mouseup', release, { once: true })
@@ -138,11 +216,12 @@ describe('editor initialization', () => {
   })
 })
 
-it.each(['pointer selection', 'wheel', 'unclassified selection during a mouse drag'])('cancels pending typewriter centering on %s', async trigger => {
+it.each(['pointer selection', 'keyboard range', 'wheel', 'unclassified selection during a mouse drag'])('cancels pending typewriter centering on %s', async trigger => {
   const host = document.createElement('div')
   document.body.append(host)
+  const typewriter = ref(true)
   const app = createApp({ render: () => h(MarkdownEditor, {
-    modelValue: 'First\nSecond', live: false, spellcheck: false, typewriter: true, focusMode: false,
+    modelValue: 'First\nSecond', live: false, spellcheck: false, typewriter: typewriter.value, focusMode: false,
     resolveUrl: (url: string) => url,
   }) })
   app.mount(host)
@@ -153,7 +232,14 @@ it.each(['pointer selection', 'wheel', 'unclassified selection during a mouse dr
     const view = EditorView.findFromDOM(host.querySelector<HTMLElement>('.cm-editor')!)!
     view.dispatch({ selection: { anchor: 1 } })
     if (trigger === 'wheel') view.scrollDOM.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 50 }))
-    else if (trigger === 'unclassified selection during a mouse drag') {
+    else if (trigger === 'keyboard range') {
+      view.dispatch({ selection: { anchor: 1, head: 6 }, userEvent: 'select.keyboard' })
+      expect(view.dom.classList.contains('has-text-selection')).toBe(true)
+      typewriter.value = false
+      await nextTick()
+      typewriter.value = true
+      await nextTick()
+    } else if (trigger === 'unclassified selection during a mouse drag') {
       view.contentDOM.addEventListener('mousedown', event => event.stopImmediatePropagation(), { capture: true, once: true })
       view.contentDOM.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, buttons: 1 }))
       view.dispatch({ selection: { anchor: 6 }, userEvent: 'select' })
@@ -162,6 +248,7 @@ it.each(['pointer selection', 'wheel', 'unclassified selection during a mouse dr
     expect(scroll).not.toHaveBeenCalled()
     view.contentDOM.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, buttons: 0 }))
     view.dispatch({ selection: { anchor: 8 } })
+    expect(view.dom.classList.contains('has-text-selection')).toBe(false)
     await new Promise(requestAnimationFrame)
     expect(scroll).toHaveBeenCalledWith(8, { y: 'center' })
   } finally {

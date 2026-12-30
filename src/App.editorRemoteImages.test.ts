@@ -64,8 +64,13 @@ async function mountWithSource(path: string) {
   return { host, button, download }
 }
 
-it('shows a top-level download action enabled only when the document has external image links', async () => {
+it('offers external image downloads in the utilities menu only for eligible documents', async () => {
   const remote = await mountWithSource('C:/notes/remote.md')
+  const tools = remote.host.querySelector<HTMLDetailsElement>('.editor-utilities')!
+  tools.open = true
+  expect(tools.contains(remote.download())).toBe(true)
+  tools.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  expect(tools.open).toBe(false)
   expect(remote.download()).not.toBeNull()
   expect(remote.download()!.disabled).toBe(false)
   expect(remote.download()!.textContent).toContain('下载外链图片')

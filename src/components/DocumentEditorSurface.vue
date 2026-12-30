@@ -18,6 +18,7 @@ const MarkdownEditor = defineAsyncComponent({
 })
 
 const props = defineProps<{
+  positionKey?: string
   mode: 'write' | 'split' | 'rich' | 'preview'
   document: ReaderDocument | null
   previewSource: string
@@ -40,6 +41,7 @@ const props = defineProps<{
 }>()
 const source = defineModel<string>({ required: true })
 const emit = defineEmits<{
+  'insert-dialog': [kind: 'table' | 'image']
   'show-source': []
   jump: [heading: HeadingItem]
   keydown: [event: KeyboardEvent]
@@ -153,6 +155,7 @@ defineExpose({ get input() { return input.value }, scrollToPreviewRegion: scroll
         <section v-show="mode !== 'preview'" class="editor-main-pane" :inert="readOnly"
           :class="mode === 'rich' ? 'editor-rich-pane' : 'editor-source-pane'">
           <MarkdownEditor ref="input" v-model="source" :directory-tree-source="previewSource" :live="mode === 'rich'"
+            :position-key="positionKey" @insert-dialog="emit('insert-dialog', $event)"
             :spellcheck="spellcheck" :typewriter="typewriter" :focus-mode="focusMode" :theme-mode="themeMode"
             :autofocusing="!stabilizeFocus" :resolve-url="resolveUrl"
             @keydown="emit('keydown', $event)" @paste="emit('paste', $event)" @copy="emit('line-clipboard', $event, false)"
@@ -192,16 +195,19 @@ defineExpose({ get input() { return input.value }, scrollToPreviewRegion: scroll
         </section>
       </div>
     </div>
-    <div v-if="status !== undefined" class="editor-statusbar">
+    <div v-if="focusMode && status !== undefined" class="focus-word-count">
+      <template v-if="selected && mode !== 'preview'">已选 {{ selected.toLocaleString() }} 字 / </template>{{ total.toLocaleString() }} 字
+    </div>
+    <div v-else-if="status !== undefined" class="editor-statusbar">
       <span>{{ mode === 'write' ? '源码写作' : mode === 'rich' ? '所见即所得' : mode === 'preview' ? '阅读预览' : '边写边读' }}</span>
-      <span class="save-feedback editor-save-state" role="status" :class="{ saved: !warning && !saving && !dirty, warning }">
+      <span class="save-feedback editor-save-state" role="status" aria-atomic="true" :class="{ saved: !warning && !saving && !dirty, warning }">
         <i v-if="dirty && !saving && !warning" aria-hidden="true" />
-        <AppIcon v-else :class="{ spinning: saving }" :name="saving ? 'sync' : warning ? 'info' : 'check'" :size="14" />
+        <AppIcon v-else aria-hidden="true" :class="{ spinning: saving }" :name="saving ? 'sync' : warning ? 'info' : 'check'" :size="14" />
         {{ status }}
       </span>
       <span class="editor-status-spacer" />
-      <div title="按 Markdown 源码统计，不含空白字符，每分钟约 400 字">
-        <template v-if="selected && mode !== 'preview'">已选 {{ selected.toLocaleString() }} 字 / </template>{{ total.toLocaleString() }} 字
+      <div class="word-count" title="按 Markdown 源码统计，不含空白字符，每分钟约 400 字">
+        <template v-if="selected && mode !== 'preview'"><strong>已选 {{ selected.toLocaleString() }} 字</strong> / </template>{{ total.toLocaleString() }} 字
         <span v-if="total && (!selected || mode === 'preview')" class="reading-estimate"> · 约 {{ readingMinutes(total) }} 分钟</span>
       </div>
       <template v-if="mode !== 'preview' && !readOnly">
@@ -214,17 +220,33 @@ defineExpose({ get input() { return input.value }, scrollToPreviewRegion: scroll
 </template>
 
 <style scoped>
-.editor-statusbar { container-type: inline-size; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
-@container (max-width: 440px) {
+.focus-word-count {
+  align-self: flex-end; padding: 3px 16px; color: color-mix(in srgb, var(--ink) 72%, var(--muted));
+  font: 12px/1.5 var(--ui-font); font-variant-numeric: tabular-nums;
+}
+.editor-statusbar {
+  container-type: inline-size; flex-wrap: wrap; font-variant-numeric: tabular-nums;
+  box-sizing: border-box; min-height: 36px; padding: 3px clamp(8px, 2%, 20px); gap: 2px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+.word-count { white-space: nowrap; }
+.word-count strong { color: var(--ink); font-weight: 600; }
+.editor-statusbar .save-feedback { color: inherit; margin: 0; }
+.editor-statusbar .save-feedback.warning { white-space: normal; overflow-wrap: anywhere; }
+@container (max-width: 540px) {
   .editor-statusbar .reading-estimate, .editor-statusbar > span:first-child { display: none; }
+}
+@container (max-width: 380px) {
+  .editor-statusbar:has(.warning) .word-count { display: none; }
+  .editor-statusbar .word-count { font-size: 12px; }
 }
 .save-feedback { display: inline-flex; align-items: center; gap: 5px; }
 .save-feedback i { width: 6px; height: 6px; background: var(--accent); border-radius: 50%; }
-.save-feedback.warning { color: var(--ink); font-weight: 600; }
+.editor-statusbar .save-feedback.warning { color: var(--ink); font-weight: 600; }
 .editor-statusbar button, .editor-statusbar input {
   border: none; padding: 4px 7px; border-radius: 5px; background: transparent; color: inherit; font: inherit;
 }
-.editor-statusbar button { cursor: pointer; }
+.editor-statusbar button { cursor: pointer; min-height: 28px; white-space: nowrap; }
 .editor-statusbar input { width: 88px; }
 .editor-statusbar button:hover, .editor-statusbar input { background: var(--accent-soft); }
 .editor-statusbar :focus-visible { outline: 2px solid var(--accent); }

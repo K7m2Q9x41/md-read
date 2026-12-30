@@ -1,5 +1,5 @@
 <script lang="ts">
-import { computed, defineComponent, type PropType } from 'vue'
+import { computed, defineComponent, onBeforeUnmount, onMounted, ref, watch, type PropType } from 'vue'
 import type { EditorMenusBindings } from '../App.vue'
 import AppIcon from './AppIcon.vue'
 import EditorMenuBar from './EditorMenuBar.vue'
@@ -223,14 +223,49 @@ export default defineComponent({
         ] },
       ]
     })
-    return { ...props.bindings, editorMenuGroups }
+    const utilities = ref<HTMLDetailsElement>()
+    function closeUtilities(event?: Event) {
+      const panel = utilities.value
+      if (!panel?.open || (event?.target instanceof Node && panel.contains(event.target))) return
+      panel.open = false
+      if (!event) panel.querySelector('summary')?.focus()
+    }
+    watch(editorFocusMode, () => { if (utilities.value) utilities.value.open = false })
+    onMounted(() => {
+      document.addEventListener('pointerdown', closeUtilities, true)
+      document.addEventListener('focusin', closeUtilities, true)
+    })
+    onBeforeUnmount(() => {
+      document.removeEventListener('pointerdown', closeUtilities, true)
+      document.removeEventListener('focusin', closeUtilities, true)
+    })
+    return { ...props.bindings, editorMenuGroups, utilities, closeUtilities }
   },
 })
 </script>
 
 <template>
   <EditorMenuBar v-show="!editorFocusMode" :groups="editorMenuGroups">
-    <button class="editor-menu-trigger editor-download-images-trigger" type="button" title="把文档中的外链图片下载到本地（仅下载外链图片）" :disabled="menuEditorMode === 'preview' || !/!\[[^\]\n]*\]\(<?https?:\/\//i.test(editorSource)" @click="downloadImagesFromMenu()"><AppIcon name="download" :size="14" />下载外链图片</button>
-    <button class="editor-menu-trigger editor-syntax-guide-trigger" type="button" aria-haspopup="dialog" aria-keyshortcuts="F1" title="Markdown 语法帮助（F1）" @click="editorSyntaxGuideOpen = true"><AppIcon name="info" :size="14" />语法帮助</button>
+    <details ref="utilities" class="editor-utilities" @keydown.esc.stop.prevent="closeUtilities()">
+      <summary aria-label="更多编辑工具" title="更多编辑工具"><AppIcon name="more" :size="18" /></summary>
+      <div class="editor-utility-panel" @click.capture="closeUtilities()">
+        <button class="editor-menu-trigger editor-download-images-trigger" type="button" title="把文档中的外链图片下载到本地（仅下载外链图片）" :disabled="menuEditorMode === 'preview' || !/!\[[^\]\n]*\]\(<?https?:\/\//i.test(editorSource)" @click="downloadImagesFromMenu()"><AppIcon name="download" :size="14" />下载外链图片</button>
+        <button class="editor-menu-trigger editor-syntax-guide-trigger" type="button" aria-haspopup="dialog" aria-keyshortcuts="F1" title="Markdown 语法帮助（F1）" @click="editorSyntaxGuideOpen = true"><AppIcon name="info" :size="14" />语法帮助</button>
+      </div>
+    </details>
   </EditorMenuBar>
 </template>
+
+<style scoped>
+.editor-utilities { position: relative; margin-inline-start: auto; align-self: center; }
+summary { display: grid; place-items: center; width: 34px; height: 28px; border-radius: 6px; cursor: pointer; color: var(--ink); }
+summary::-webkit-details-marker { display: none; }
+summary:hover, details[open] summary { background: var(--accent-soft); }
+summary:focus-visible { outline: 2px solid var(--accent); }
+.editor-utility-panel {
+  position: absolute; right: 0; top: calc(100% + 5px); width: 176px; padding: 5px;
+  border-radius: 10px; border: 1px solid var(--border); background: var(--surface-raised);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 12%);
+}
+.editor-utility-panel button { width: 100%; min-height: 34px; border: 0; justify-content: flex-start; }
+</style>

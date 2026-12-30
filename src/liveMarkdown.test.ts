@@ -12,6 +12,24 @@ import { markdownProcessor } from './markdown/processor'
 import { parseEditableTable } from './tableEditing'
 import { activeAppDialog, resolveAppDialog } from './appDialog'
 
+it('defers new Markdown styling until IME confirmation', async () => {
+  const view = new EditorView({ doc: '**', selection: { anchor: 2 },
+    extensions: [markdown({ base: markdownLanguage }), liveMarkdown({ resolveUrl: url => url, openLink() {}, message() {} })],
+  })
+  try {
+    view.contentDOM.dispatchEvent(new Event('compositionstart', { bubbles: true }))
+    view.dispatch({ changes: { from: 2, insert: 'zhong' }, selection: { anchor: 7 }, userEvent: 'input.type.compose.start' })
+    await new Promise(requestAnimationFrame)
+    view.dispatch({ changes: { from: 2, to: 7, insert: '中文**' }, selection: { anchor: 6 }, userEvent: 'input.type.compose' })
+    view.dispatch({ selection: { anchor: 6 }, userEvent: 'select' })
+    expect(view.contentDOM.textContent).toBe('**中文**')
+    view.contentDOM.dispatchEvent(new Event('compositionend', { bubbles: true }))
+    await new Promise(requestAnimationFrame)
+    expect(view.contentDOM.textContent).toBe('中文')
+    expect(view.state.selection.main.head).toBe(6)
+  } finally { view.destroy() }
+})
+
 it('formats completed inline syntax at the caret without changing the source', () => {
   const host = document.createElement('div')
   const view = new EditorView({ state: EditorState.create({

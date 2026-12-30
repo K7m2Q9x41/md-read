@@ -70,7 +70,7 @@ import type { Annotation, InkMark, HeadingItem, ReaderDocument, ReaderRegion } f
 import { escapeHtml, isQuarkImageUrl } from './markdown/shared'
 import { makeImplicitMarkdownHeadingsExplicit, parseMarkdown } from './parser'
 import { getDocumentStatistics } from './documentStats'
-import { mapDraftOffset, regionAtOffset } from './editorPosition'
+import { mapDraftOffset, regionAtOffset, writingPosition } from './editorPosition'
 import { buildRegionLayout, findVirtualIndex, includeImagePartners, virtualRegionThreshold } from './readerRegionLayout'
 import { createReaderOutlineNavigation, readerOutlineTopMargin } from './readerOutlineNavigation'
 import { markdownToTree } from './asciiDiagram'
@@ -637,6 +637,11 @@ const comparisonSurface = ref<InstanceType<typeof ComparisonDocumentEditorCompon
 const comparisonEditorOutlineOpen = ref(editorOutlineOpen.value)
 const comparisonMenuActive = computed(() => !!comparisonDraft.value && (!editorOpen.value || fileOpenTarget.value === 'comparison'))
 const menuEditorMode = computed(() => comparisonMenuActive.value ? comparisonSurface.value?.mode ?? 'rich' : editorMode.value)
+const menuEditorFile = computed<FileTreeEntry>(() => {
+  const other = comparisonMenuActive.value ? comparisonDraft.value?.document : undefined
+  const path = other?.path ?? editorDocumentPath.value
+  return { path, name: fileNameOf(path) || '未命名文档', documentId: other?.id ?? editorDocumentId.value }
+})
 const menuOutlineOpen = computed(() => comparisonMenuActive.value ? comparisonSurface.value?.outlineOpen ?? false : editorOutlineOpen.value)
 const menuHasOutline = computed(() => comparisonMenuActive.value ? comparisonSurface.value?.hasOutline : !!editorPreviewDocument.value?.headings.length)
 const comparisonAutofocus = ref(true)
@@ -859,7 +864,11 @@ const groupedOpenDocuments = computed(() => {
     if (group) group.push(document)
     else groups.set(directory, [document])
   }
-  return [...groups].map(([directory, documents]) => ({ directory, documents }))
+  const folders = [...groups].map(([directory, documents]) => ({ directory, documents, recent: false }))
+  if (tabSearchQuery.value.trim()) return folders
+  const documents = store.recentTabIds.slice(0, 5).map(store.documentById)
+    .filter((document): document is ReaderDocument => Boolean(document))
+  return documents.length ? [{ directory: '最近访问', documents, recent: true }, ...folders] : folders
 })
 const libraryNow = ref(Date.now())
 watch(view, (page, previous, onCleanup) => {
@@ -1944,7 +1953,10 @@ async function openEditor() {
   const readingId = viewport && viewport.scrollTop > 0 && ['markdown', 'split'].includes(readerDisplayMode.value)
     ? regionAtScrollPosition(viewport, document.id) : undefined
   const readingRegion = readingId ? readingRegionsById.value.get(readingId) : undefined
-  pendingWritingOffset = readingRegion ? mapDraftOffset(document.source, editorSource.value, readingRegion.sourceStart) : undefined
+  const saved = writingPosition(document.path, editorSource.value.length)
+  const savedRegion = saved && regionAtOffset(document.regions, mapDraftOffset(editorSource.value, document.source, saved.offset))
+  pendingWritingOffset = readingRegion && readingRegion.id !== savedRegion?.id
+    ? mapDraftOffset(document.source, editorSource.value, readingRegion.sourceStart) : undefined
   editorCursor.value = { line: 1, column: 1 }
   editorCursorOffset.value = 0
   editorOpen.value = true
@@ -3160,6 +3172,11 @@ async function organizeEditorMedia() {
   } finally {
     busyAction.value = null
   }
+}
+
+function openInsertDialog(kind: 'table' | 'image', input?: EditorInput) {
+  if (kind === 'table') insertEditorTable(input)
+  else void importEditorMedia('image', input)
 }
 
 function insertEditorTable(comparisonInput?: EditorInput) {
@@ -5546,6 +5563,10 @@ async function openFilesystemTreeNode(node: FileSystemTreeNode) {
 async function renameFileContextEntry() {
   const file = fileContextMenu.value?.file
   fileContextMenu.value = null
+  if (file) await renameMarkdownEntry(file)
+}
+
+async function renameMarkdownEntry(file: FileTreeEntry) {
   if (!file || !canManageMarkdownEntry(file) || busyAction.value) return
   const value = await promptAppText({
     title: '重命名 Markdown 文件',
@@ -5560,13 +5581,22 @@ async function renameFileContextEntry() {
   const nextPath = joinFilePath(fileDirectoryPath(file.path), name)
   if (filePathKey(nextPath) === filePathKey(file.path)) return
   if (hasCurrentFile(nextPath)) { notify('同名文件已存在'); return }
+  const reopen = editorOpen.value && filePathKey(editorDocumentPath.value) === filePathKey(file.path)
+  if (reopen && (editorDirty.value || editorSaving.value || editorConflict.value)) {
+    notify('请先保存当前文档，再重命名文件')
+    return
+  }
+  if (reopen && !await closeEditor()) return
   busyAction.value = 'file'
   try {
     const { renameFile } = await import('./fileOperations')
     await renameFile(fileOperationsContext, file, nextPath, name)
   } catch (error) {
     notify(error instanceof Error ? error.message : '重命名失败')
-  } finally { busyAction.value = null }
+  } finally {
+    busyAction.value = null
+    if (reopen && [file.path, nextPath].includes(store.currentDocument?.path ?? '')) await openEditor()
+  }
 }
 
 async function moveFileContextEntry() {
@@ -6076,6 +6106,14 @@ function onKeydown(event: KeyboardEvent) {
       else if (event.key === '-') setViewerZoom(viewerZoom.value - .1)
       else resetViewerView()
     }
+    return
+  }
+  if (event.key === 'Escape' && editorFocusMode.value && (editorOpen.value || comparisonDraft.value) &&
+      !quickOpenOpen.value && !searchOpen.value && !editorFindOpen.value && !editorEmojiPickerOpen.value &&
+      !editorContextMenu.value && !tableBuilderOpen.value && !imageManagerOpen.value && !exportOpen.value &&
+      !document.querySelector('[aria-modal="true"], .editor-find-panel, .cm-tooltip-autocomplete, .format-bar:not([hidden])')) {
+    event.preventDefault()
+    editorFocusMode.value = false
     return
   }
   if (editorOpen.value && !quickOpenOpen.value && !searchOpen.value) {
@@ -8256,21 +8294,31 @@ export type SettingsBindings = typeof settingsBindings
             </template>
           </aside>
           <div class="reader-main-column" :class="{ 'has-document-editor': editorOpen || comparisonDraft,
-            'auto-quiet': quietWriting && !menuSaveWarning && !editorSaving && !comparisonDraft?.saving && !editorFindOpen }">
-          <EditorMenus v-if="editorOpen || comparisonDraft" :bindings="editorMenusBindings" />
+            'auto-quiet': quietWriting && !menuSaveWarning && !editorFindOpen }">
           <MarkdownSyntaxGuide v-if="(editorOpen || comparisonDraft) && editorSyntaxGuideOpen" :can-insert="menuEditorMode !== 'preview' && !!(comparisonMenuActive ? comparisonSurface?.input : editorTextarea)" :copy="writeTextToClipboard" @close="editorSyntaxGuideOpen = false" @insert="insertFromSyntaxGuide" />
           <div v-if="(editorOpen || comparisonDraft) && (editorToolbarVisible || editorFocusMode)" class="editor-document-actions" role="group" aria-label="编辑文档操作">
-            <span v-if="showSecondDocument" class="editor-save-state">{{ comparisonMenuActive ? '对照文档' : '主文档' }}</span>
-            <Button type="outline" @click="closeMenuEditor"><template #icon><AppIcon name="chevron-left" :size="16" /></template>返回阅读</Button>
+            <Button class="editor-return" type="outline" aria-label="返回阅读" title="返回阅读" @click="closeMenuEditor"><template #icon><AppIcon name="chevron-left" :size="16" /></template><span>返回阅读</span></Button>
+            <span v-if="showSecondDocument" class="editor-pane-name">{{ comparisonMenuActive ? '对照文档' : '主文档' }}</span>
+            <button v-if="canManageMarkdownEntry(menuEditorFile) && !comparisonMenuActive && !editorFocusMode" class="editor-filename" type="button"
+              :title="menuEditorFile.path + ' · 点击重命名'" :aria-label="'重命名 ' + menuEditorFile.name" @click="renameMarkdownEntry(menuEditorFile)">{{ menuEditorFile.name }}</button>
+            <span v-else class="editor-filename" :title="menuEditorFile.path">{{ menuEditorFile.name }}</span>
+            <select v-if="!editorFocusMode" class="editor-mode-select" aria-label="编辑模式" :value="menuEditorMode"
+              @change="setMenuEditorMode(($event.target as HTMLSelectElement).value as typeof editorMode)">
+              <option value="rich">所见即所得</option>
+              <option value="write">源码</option>
+              <option value="split">并排预览</option>
+              <option value="preview">只读预览</option>
+            </select>
             <Button v-if="!editorFocusMode && store.openDocuments.length > 1 && (!editorOpen || !comparisonDraft)" type="secondary" @click="openDualEditor">双编辑</Button>
-            <Button v-if="!editorFocusMode && menuHasOutline" type="secondary" :aria-expanded="menuOutlineOpen" :aria-controls="comparisonMenuActive ? undefined : 'editor-draft-outline'" @click="toggleMenuOutline"><template #icon><AppIcon name="reader" :size="16" /></template>{{ menuOutlineOpen ? '隐藏大纲' : '显示大纲' }}</Button>
-            <Button type="secondary" aria-label="专注写作" aria-keyshortcuts="F8" title="专注写作（F8）" :aria-pressed="editorFocusMode" @click="editorFocusMode = !editorFocusMode">{{ editorFocusMode ? '退出专注' : '专注写作' }}</Button>
+            <Button v-if="!editorFocusMode && menuHasOutline" type="secondary" :aria-label="menuOutlineOpen ? '隐藏大纲' : '显示大纲'" :title="menuOutlineOpen ? '隐藏大纲' : '显示大纲'" :aria-expanded="menuOutlineOpen" :aria-controls="comparisonMenuActive ? undefined : 'editor-draft-outline'" @click="toggleMenuOutline"><template #icon><AppIcon name="reader" :size="16" /></template>{{ menuOutlineOpen ? '隐藏大纲' : '显示大纲' }}</Button>
+            <Button type="secondary" aria-label="专注写作" aria-keyshortcuts="F8" :title="editorFocusMode ? '退出专注（Esc 或 F8）' : '专注写作（F8）'" :aria-pressed="editorFocusMode" @click="editorFocusMode = !editorFocusMode"><template #icon><AppIcon name="focus" :size="16" /></template>{{ editorFocusMode ? '退出专注' : '专注写作' }}</Button>
             <Button v-if="editorFocusMode" type="primary" :disabled="comparisonMenuActive ? !comparisonDirty || !!comparisonDraft?.saving : !editorDirty || editorSaving" @click="comparisonMenuActive ? saveComparisonEditor() : saveEditor()">保存</Button>
             <span v-if="!editorStatusbarVisible || editorFocusMode" class="editor-save-state" role="status">
               <AppIcon :name="menuSaveWarning ? 'info' : (comparisonMenuActive ? !!comparisonDraft?.saving : editorSaving) ? 'sync' : (comparisonMenuActive ? comparisonDirty : editorDirty) ? 'edit' : 'check'" :size="14" />
               {{ comparisonMenuActive ? comparisonStatus : editorStatus }}
             </span>
           </div>
+          <EditorMenus v-if="editorOpen || comparisonDraft" :bindings="editorMenusBindings" />
           <ReaderToolbar :bindings="readerToolbarBindings" />
           <Alert v-if="visibleSaveIssue && !editorConflict" class="reader-operation-alert" type="error" show-icon closable :message="visibleSaveIssue.title" :description="visibleSaveIssue.detail" @close="saveIssue = undefined">
             <template #action><Button size="small" @click="visibleSaveIssue.retry">重试保存</Button></template>
@@ -8283,8 +8331,8 @@ export type SettingsBindings = typeof settingsBindings
           <div v-if="tabListOpen" id="reader-tab-list" class="tab-list-popover" role="menu" @click.stop>
             <div class="tab-list-heading"><span>已打开文档</span><small>{{ store.openDocuments.length }}</small></div>
             <Input v-if="store.openDocuments.length > 3" v-model="tabSearchQuery" class="tab-list-search" allow-clear placeholder="搜索已打开标签…" :input-attrs="{ 'aria-label': '搜索已打开标签' }"><template #prefix><AppIcon name="search" :size="13" /></template></Input>
-            <div v-for="group in groupedOpenDocuments" :key="group.directory" class="tab-list-group" role="group" :aria-label="group.directory">
-              <div class="tab-list-group-heading" :title="group.directory"><AppIcon name="folder" :size="13" /><span class="tab-list-group-copy"><strong>{{ folderNameOf(group.directory) }}</strong><small v-if="group.directory !== '当前工作区'">{{ group.directory }}</small></span><small class="tab-list-group-count">{{ group.documents.length }}</small></div>
+            <div v-for="group in groupedOpenDocuments" :key="group.recent ? 0 : group.directory" class="tab-list-group" role="group" :aria-label="group.directory">
+              <div class="tab-list-group-heading" :title="group.directory"><AppIcon :name="group.recent ? 'history' : 'folder'" :size="13" /><span class="tab-list-group-copy"><strong>{{ group.recent ? group.directory : folderNameOf(group.directory) }}</strong><small v-if="!group.recent && group.directory !== '当前工作区'">{{ group.directory }}</small></span><small class="tab-list-group-count">{{ group.documents.length }}</small></div>
               <button v-for="document in group.documents" :key="document.id" class="tab-list-item" :class="{ active: store.currentDocumentId === document.id }" type="button" role="menuitem" @click="chooseDocument(document.id); closeTabMenus()">
                 <AppIcon name="reader" :size="14" />
                 <span class="tab-list-copy"><strong :title="document.path">{{ fileNameOf(document.path) }}</strong><small :title="document.title">{{ displayTitle(document.title) }}</small></span>
@@ -8310,9 +8358,10 @@ export type SettingsBindings = typeof settingsBindings
               v-on="mindmapPanEvents" @scroll="onReaderScroll" @wheel="onReaderWheel" @pointerdown="onReaderPointerDown" @mouseup="captureSelection">
               <div v-if="exporting" class="editor-safety-notice" role="status">正在生成完整导出文件…</div>
               <DocumentEditorSurface v-if="editorOpen" ref="primaryEditorSurface" v-model="editorSource" v-model:split-ratio="editorSplitRatio"
+                :position-key="editorDocumentPath" @insert-dialog="openInsertDialog"
                 :mode="editorMode" :document="editorPreviewDocument" :preview-source="editorPreviewSource" :preview-failed="editorPreviewResult.failed"
                 :cursor="{ ...editorCursor, offset: editorCursorOffset }" :outline-open="editorOutlineOpen" outline-id="editor-draft-outline"
-                :status="editorStatusbarVisible && !editorFocusMode ? editorStatus : undefined"
+                :status="editorStatusbarVisible ? editorStatus : undefined"
                 :saving="editorSaving" :warning="!!(visibleSaveIssue || editorConflict || editorBackupError)" :dirty="editorDirty" :read-only="filesystemMovingSource === filePathKey(editorDocumentPath)" :course-outline="editorCourseOutline"
                 :spellcheck="advancedSettings.spellcheck" :typewriter="advancedSettings.typewriterMode" :focus-mode="editorFocusMode"
                 :theme-mode="store.activeTheme?.manifest.mode" :resolve-url="url => resolveEditorAssetUrl(editorDocumentPath, url)"
@@ -8385,11 +8434,11 @@ export type SettingsBindings = typeof settingsBindings
                 <template v-if="comparisonDraft?.document.id === document.id">
                   <ComparisonDocumentEditor :key="document.id" ref="comparisonSurface" v-model="comparisonDraft.source" :path="document.path" :reader-document="document" :autofocusing="comparisonAutofocus"
                     :initial-mode="editorMode" :spellcheck="advancedSettings.spellcheck" :typewriter="advancedSettings.typewriterMode" :focus-mode="editorFocusMode"
-                    :status="editorStatusbarVisible && !editorFocusMode ? comparisonStatus : undefined" :saving="!!comparisonDraft?.saving" :warning="!!(comparisonDraft?.saveError || comparisonDraft?.backupError || comparisonDraft?.conflict)" :dirty="comparisonDirty" :read-only="filesystemMovingSource === filePathKey(document.path)"
+                    :status="editorStatusbarVisible ? comparisonStatus : undefined" :saving="!!comparisonDraft?.saving" :warning="!!(comparisonDraft?.saveError || comparisonDraft?.backupError || comparisonDraft?.conflict)" :dirty="comparisonDirty" :read-only="filesystemMovingSource === filePathKey(document.path)"
                     :theme-mode="store.activeTheme?.manifest.mode" :outline-open="comparisonEditorOutlineOpen" :resolve-url="url => resolveMarkdownAssetUrl(document.path, url, store.getDocumentAssets(document.id))"
                     @save="saveComparisonEditor" @keydown="onEditorKeydown" @paste="onEditorPaste" @line-clipboard="onEditorLineClipboard" @editor-context="openEditorContextMenu"
                     @message="notify" @link="openExternalLink($event, document)" @open-image="openDocumentImage($event, document.id)" @toggle-outline="comparisonEditorOutlineOpen = $event"
-                    @focusin="fileOpenTarget = 'comparison'" @code-language="rememberEditorCodeLanguage">
+                    @insert-dialog="openInsertDialog" @focusin="fileOpenTarget = 'comparison'" @code-language="rememberEditorCodeLanguage">
                     <template #before-workspace>
                       <Alert v-if="comparisonDraft.conflict || comparisonDraft.backupError || comparisonDraft.saveError" class="editor-operation-alert"
                         type="warning" show-icon :message="comparisonDraft.backupError || comparisonDraft.saveError || comparisonStatus" :description="comparisonDraft.conflict ? '原文件未覆盖。可逐处对比并另存合并副本。' : undefined">

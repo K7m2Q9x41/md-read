@@ -26,7 +26,9 @@ function placeBar(view: EditorView, el: HTMLElement, from: number, to: number) {
   function dock() {
     el.classList.add('docked')
     el.style.left = '6px'
-    el.style.top = '-34px'
+    // Dock at the edge farthest from the start of the selection.
+    el.style.top = anchor && anchor.top < frame.top + frame.height / 2
+      ? Math.max(0, frame.height - 38) + 'px' : '6px'
     return true
   }
   if (!anchor) return dock()
@@ -87,7 +89,7 @@ function hide() {
   if (bar.value) bar.value.hidden = true
 }
 
-function show(view: EditorView, keyboard = false, delay = 150) {
+function show(view: EditorView, keyboard = false, delay = 120) {
   hide()
   const { from, to, empty } = view.state.selection.main
   if (empty || view.state.readOnly || view.state.selection.ranges.length !== 1) return
@@ -127,6 +129,18 @@ function apply(mark: string, keyboard: boolean) {
   }
 }
 
+function navigate(event: KeyboardEvent) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !bar.value) return
+  const buttons = Array.from(bar.value.querySelectorAll('button'))
+  const index = buttons.indexOf(event.target as HTMLButtonElement)
+  if (index < 0) return
+  const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: buttons.length - 1 }
+  if (!Object.hasOwn(next, event.key)) return
+  event.preventDefault()
+  event.stopPropagation()
+  buttons[(next[event.key as keyof typeof next] + buttons.length) % buttons.length].focus({ preventScroll: true })
+}
+
 function escape() {
   if (!editor && !timer) return false
   editor?.focus()
@@ -139,7 +153,7 @@ defineExpose({ show, hide, escape, reposition })
 
 <template>
   <div ref="bar" hidden class="format-bar" role="group" aria-label="选中文本格式"
-    @mousedown.prevent @keydown.esc.stop.prevent="escape">
+    @mousedown.prevent @keydown="navigate" @keydown.esc.stop.prevent="escape">
     <button v-for="[icon, label, mark] in tools" :key="icon" type="button"
       :aria-label="label" :title="label" :aria-pressed="icon === 'link' ? undefined : active.has(mark)" @click="apply(mark, $event.detail === 0)">
       <AppIcon :name="icon" :size="16" />
@@ -149,15 +163,18 @@ defineExpose({ show, hide, escape, reposition })
 
 <style scoped>
 .format-bar:not([hidden]) {
-  position: absolute; z-index: 6; display: flex; gap: 2px; padding: 4px;
-  background: var(--surface-raised); border: 1px solid var(--border); border-radius: 11px;
-  box-shadow: 0 4px 16px rgb(0 0 0 / 13%); color: var(--ink);
+  position: absolute; z-index: 6; display: flex; gap: 2px; padding: 3px 5px;
+  background: var(--surface-raised); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: 0 2px 4px rgb(0 0 0 / 5%), 0 6px 18px rgb(0 0 0 / 10%); color: var(--ink);
 }
 button {
   display: grid; place-items: center; width: 32px; height: 32px; padding: 0;
   border: none; background: transparent; color: inherit; border-radius: 7px; cursor: pointer;
 }
-button:last-child { margin-left: 5px; }
+button:nth-child(4) { position: relative; margin-inline-start: 9px; }
+button:nth-child(4)::before {
+  content: ''; position: absolute; inset-inline-start: -6px; height: 16px; width: 1px; background: var(--border);
+}
 .format-bar.docked:not([hidden]) {
   max-width: calc(100% - 12px); box-sizing: border-box; height: 32px; padding: 1px 3px;
   border-radius: 8px; box-shadow: 0 1px 4px rgb(0 0 0 / 8%); animation: none;
@@ -168,6 +185,7 @@ button[aria-pressed=true] { box-shadow: inset 0 -2px var(--accent); }
 button:focus-visible { outline: 2px solid var(--accent); }
 @media (pointer: coarse) { button { width: 44px; height: 44px; } }
 @media (prefers-reduced-motion: no-preference) {
+  button { transition: color 100ms ease, background-color 100ms ease; }
   .format-bar:not([hidden]) { animation: reveal 110ms ease-out; }
   @keyframes reveal { from { opacity: 0; transform: translateY(2px); } }
 }

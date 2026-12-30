@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import { formatClipboardToMarkdown } from '../pasteMarkdown'
+import { completionKeymap, completionStatus, startCompletion, closeCompletion } from '@codemirror/autocomplete'
+import { canInsertBlock, quickInsert, type InsertDialog } from '../editorQuickInsert'
+import AppIcon from './AppIcon.vue'
+import { rememberWritingPosition, writingPosition } from '../editorPosition'
 import { computed, getCurrentInstance, h, render, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { Compartment, EditorState, Prec, StateEffect, StateField, Transaction } from '@codemirror/state'
-import { Decoration, type DecorationSet, EditorView, keymap, drawSelection, dropCursor, lineNumbers, highlightActiveLine } from '@codemirror/view'
+import { Decoration, type DecorationSet, EditorView, keymap, dropCursor, lineNumbers, highlightActiveLine } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, isolateHistory, undo, redo, undoDepth, redoDepth } from '@codemirror/commands'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { Subscript, Superscript } from '@lezer/markdown'
@@ -18,8 +22,9 @@ import EditorDirectoryNavigator from './EditorDirectoryNavigator.vue'
 import EditorSelectionBar from './EditorSelectionBar.vue'
 import MermaidBlock from './MermaidBlock.vue'
 
-const props = withDefaults(defineProps<{ modelValue: string; directoryTreeSource?: string; live: boolean; spellcheck: boolean; typewriter: boolean; focusMode: boolean; themeMode?: ThemeManifest['mode']; autofocusing?: boolean; resolveUrl: (url: string) => string }>(), { autofocusing: true })
+const props = withDefaults(defineProps<{ modelValue: string; positionKey?: string; directoryTreeSource?: string; live: boolean; spellcheck: boolean; typewriter: boolean; focusMode: boolean; themeMode?: ThemeManifest['mode']; autofocusing?: boolean; resolveUrl: (url: string) => string }>(), { autofocusing: true })
 const emit = defineEmits<{
+  'insert-dialog': [kind: InsertDialog]
   'update:modelValue': [value: string]
   caret: [position: { offset: number; line: number; column: number }]
   keydown: [event: KeyboardEvent]
@@ -33,6 +38,44 @@ const emit = defineEmits<{
   'refresh-directory-tree': []
 }>()
 const host = ref<HTMLElement | null>(null)
+const insertAt = ref<{ pos: number; left: number; top: number }>()
+function hoverLine(event: PointerEvent) {
+  stopTyping()
+  if (view?.dom.classList.contains('quiet-writing') && !event.buttons) {
+    const frame = view.dom.getBoundingClientRect()
+    if (event.clientY < frame.top + 40 || event.clientY > frame.bottom - 40) revealControls()
+  }
+  if (!view || event.buttons || event.pointerType === 'touch' || view.compositionStarted || completionStatus(view.state)) {
+    insertAt.value = undefined
+    return
+  }
+  const target = event.target as Element
+  if (target.closest('.insert-handle')) return
+  const line = target.closest('.cm-line')
+  if (!line || !view.contentDOM.contains(line)) {
+    // Keep the handle reachable across the gap between the text and the margin.
+    const button = host.value?.parentElement?.querySelector('.insert-handle')?.getBoundingClientRect()
+    if (!button || event.clientY < button.top || event.clientY > button.bottom || event.clientX < button.left || event.clientX > button.right + 10) insertAt.value = undefined
+    return
+  }
+  const pos = view.posAtDOM(line)
+  if (view.state.doc.lineAt(pos).length || !canInsertBlock(view.state, pos)) {
+    insertAt.value = undefined
+    return
+  }
+  if (insertAt.value?.pos === pos) return
+  const bounds = line.getBoundingClientRect()
+  const frame = host.value!.getBoundingClientRect()
+  insertAt.value = { pos, left: Math.max(0, bounds.left - frame.left - 32), top: bounds.top - frame.top + (bounds.height - 26) / 2 }
+}
+function openInsert() {
+  if (!view || !insertAt.value || view.compositionStarted) return
+  const anchor = insertAt.value.pos
+  insertAt.value = undefined
+  view.focus()
+  view.dispatch({ selection: { anchor }, userEvent: 'select.pointer' })
+  startCompletion(view)
+}
 const streak = writingStreak()
 function revealControls() {
   streak.reset()
@@ -68,7 +111,7 @@ let selectionPointerDown = false
 let selectionDragFrozen = false
 let selectionScrollTop: number | null = null
 let typewriterFrame: number | null = null
-let outlineJump: { anchor: number } | null = null
+let outlineJump: { anchor: number; margin?: number } | null = null
 let outlineResizeObserver: ResizeObserver | undefined
 const cursorLine = ref(1)
 const treeAnchorTop = ref<number | null>(null)
@@ -94,9 +137,9 @@ const outlineMeasure = {
     const jump = outlineJump
     if (!jump) return null
     const scroller = editor.scrollDOM
-    const caret = editor.coordsAtPos(jump.anchor, 1)
+    const caret = jump.margin === undefined ? editor.coordsAtPos(jump.anchor, 1) : null
     const top = caret?.top ?? editor.documentTop + editor.lineBlockAt(jump.anchor).top
-    const position = scroller.scrollTop + top - scroller.getBoundingClientRect().top - outlineTopMargin
+    const position = scroller.scrollTop + top - scroller.getBoundingClientRect().top - (jump.margin ?? outlineTopMargin)
     const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
     return { jump, top: Math.min(maxScroll, Math.max(0, position)) }
   },
@@ -123,12 +166,16 @@ function jumpToHeading(offset: number) {
     effects: EditorView.scrollIntoView(anchor, { y: 'start', yMargin: outlineTopMargin }),
     userEvent: 'select.outline',
   })
-  outlineJump = { anchor }
-  view.requestMeasure(outlineMeasure)
+  trackViewportAnchor(view, anchor)
+}
+
+function trackViewportAnchor(editor: EditorView, anchor: number, margin?: number) {
+  outlineJump = { anchor, margin }
+  editor.requestMeasure(outlineMeasure)
   // Images above the target can resize the rendered document after the initial reveal.
   if (typeof ResizeObserver !== 'undefined') {
     outlineResizeObserver ??= new ResizeObserver(() => view?.requestMeasure(outlineMeasure))
-    outlineResizeObserver.observe(view.contentDOM)
+    outlineResizeObserver.observe(editor.contentDOM)
   }
 }
 
@@ -264,7 +311,8 @@ function replaceSource(value: string, start?: number, end = start, isolated = fa
 }
 
 function centerCaret() {
-  if (view && props.typewriter) view.dispatch({ effects: EditorView.scrollIntoView(view.state.selection.main.head, { y: 'center' }) })
+  if (!view || !props.typewriter || selectionPointerDown || view.compositionStarted || !view.state.selection.main.empty) return
+  view.dispatch({ effects: EditorView.scrollIntoView(view.state.selection.main.head, { y: 'center' }) })
 }
 
 function cancelTypewriterCenter() {
@@ -273,6 +321,21 @@ function cancelTypewriterCenter() {
   typewriterFrame = null
 }
 
+let saveTimer: ReturnType<typeof setTimeout> | undefined
+function savePosition() {
+  clearTimeout(saveTimer)
+  if (!view || !props.positionKey || !view.scrollDOM.clientHeight) return
+  const { doc, selection } = view.state
+  const top = view.scrollDOM.scrollTop
+  const block = view.lineBlockAtHeight(top + view.scrollDOM.clientHeight / 3)
+  rememberWritingPosition({ path: props.positionKey, offset: selection.main.head,
+    length: doc.length, top, anchor: block.from, margin: block.top + view.documentPadding.top - top })
+}
+function queuePosition() {
+  if (!props.positionKey) return
+  clearTimeout(saveTimer)
+  saveTimer = setTimeout(savePosition, 450)
+}
 onMounted(() => {
   host.value!.addEventListener('focusin', onFocus)
   host.value!.addEventListener('mousedown', onSelectionMouseDown, true)
@@ -283,7 +346,9 @@ onMounted(() => {
   const createEditor = () => new EditorView({ parent: host.value!, state: EditorState.create({ doc: props.modelValue, extensions: [
     // Tauri's packaged CSP requires dynamic editor styles to reuse its style nonce.
     EditorView.cspNonce.of(document.querySelector<HTMLStyleElement>('style[nonce]')?.nonce ?? ''),
-    EditorState.lineSeparator.of('\n'), ...(fallback.value ? [] : [markdown({ base: markdownLanguage, extensions: [Subscript, Superscript] }), editorCodeHighlight]), history(), drawSelection(), dropCursor(), highlightActiveLine(), EditorView.lineWrapping,
+    EditorState.lineSeparator.of('\n'), ...(fallback.value ? [] : [markdown({ base: markdownLanguage, extensions: [Subscript, Superscript] }), editorCodeHighlight]), history(), dropCursor(), highlightActiveLine(), EditorView.lineWrapping,
+    quickInsert(kind => emit('insert-dialog', kind)),
+    Prec.highest(keymap.of(completionKeymap.filter(binding => binding.key && binding.key !== 'Ctrl-Space'))),
     keymap.of([...historyKeymap, ...defaultKeymap]), appearance.of(extensions()), editorCodeFolding, findHighlights,
     // Ignore pending caret reveals while the mouse is selecting. Edge scrolling uses the scroller directly.
     EditorView.scrollHandler.of(() => selectionPointerDown && !selectionDragFrozen),
@@ -305,6 +370,8 @@ onMounted(() => {
         return event.defaultPrevented
       },
       compositionstart(_, editor) {
+        closeCompletion(editor)
+        insertAt.value = undefined
         formatBar.value?.hide()
         cancelTypewriterCenter()
         editor.dom.classList.remove('has-caret-glide')
@@ -319,9 +386,11 @@ onMounted(() => {
       if (update.docChanged || (update.selectionSet && !update.transactions.some(transaction => transaction.isUserEvent('select.outline')))) cancelOutlineJump()
       if (update.docChanged) { publishing = true; try { emit('update:modelValue', update.state.doc.toString()) } finally { publishing = false } }
       if (update.docChanged || update.selectionSet) {
+        queuePosition()
+        insertAt.value = undefined
         formatBar.value?.hide()
         const keyboardSelection = update.transactions.some(t => t.annotation(Transaction.userEvent) === 'select' || t.isUserEvent('select.keyboard'))
-        if (!selectionPointerDown && !update.docChanged && keyboardSelection) {
+        if (!selectionPointerDown && !update.view.compositionStarted && !update.docChanged && keyboardSelection) {
           formatBar.value?.show(update.view)
         }
         if (update.docChanged && update.transactions.some(t => t.isUserEvent('input.type'))) {
@@ -335,6 +404,7 @@ onMounted(() => {
         const line = update.state.doc.lineAt(offset)
         const previous = update.startState.selection.main
         const current = update.state.selection.main
+        update.view.dom.classList.toggle('has-text-selection', !current.empty)
         const localMove = previous.empty && current.empty && Math.abs(current.head - previous.head) <= 4
           && line.number === update.startState.doc.lineAt(previous.head).number
         const typingOrKeyboard = keyboardSelection || update.transactions.some(transaction =>
@@ -344,10 +414,10 @@ onMounted(() => {
         cursorLine.value = line.number
         emit('caret', { offset, line: line.number, column: offset - line.from + 1 })
         emit('history', { undo: undoDepth(update.state) > 0, redo: redoDepth(update.state) > 0 })
-        if (props.typewriter && !update.view.composing && !selectionPointerDown && !update.transactions.some(transaction => transaction.isUserEvent('select.pointer') || transaction.isUserEvent('select.outline') || transaction.isUserEvent('select.document-edge') || transaction.isUserEvent('select.fold') || transaction.isUserEvent('select.table') || transaction.isUserEvent('input.table'))) {
+        if (props.typewriter && current.empty && !update.view.compositionStarted && !selectionPointerDown && !update.transactions.some(transaction => transaction.isUserEvent('select.pointer') || transaction.isUserEvent('select.outline') || transaction.isUserEvent('select.document-edge') || transaction.isUserEvent('select.fold') || transaction.isUserEvent('select.table') || transaction.isUserEvent('input.table'))) {
           typewriterFrame = requestAnimationFrame(() => {
             typewriterFrame = null
-            if (!view?.composing) centerCaret()
+            centerCaret()
           })
         }
       }
@@ -373,6 +443,18 @@ onMounted(() => {
     }
   }
   if (props.autofocusing) view?.focus()
+  window.addEventListener('pagehide', savePosition)
+  if (view && props.positionKey) {
+    const saved = writingPosition(props.positionKey, view.state.doc.length)
+    if (saved) {
+      const viewport = saved.viewport
+      const restore = viewport && viewport.top > 0 ? viewport : undefined
+      view.dispatch({ selection: { anchor: saved.offset }, userEvent: 'select.outline',
+        scrollIntoView: !viewport,
+        effects: restore ? EditorView.scrollIntoView(restore.anchor, { y: 'start', yMargin: restore.margin }) : [] })
+      if (restore) trackViewportAnchor(view, restore.anchor, restore.margin)
+    }
+  }
   view?.requestMeasure(treeAnchorMeasure)
   view?.scrollDOM.addEventListener('scroll', onEditorScroll, { passive: true })
 })
@@ -383,6 +465,8 @@ function restoreSelectionScroll() {
   if (Math.abs(scroller.scrollTop - top) > 1) scroller.scrollTo({ top, behavior: 'instant' })
 }
 function onEditorScroll() {
+  queuePosition()
+  insertAt.value = undefined
   formatBar.value?.reposition()
   restoreSelectionScroll()
   if (activeDirectoryTree.value) view?.requestMeasure(treeAnchorMeasure)
@@ -398,6 +482,8 @@ watch(() => props.typewriter, () => {
   centerCaret()
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', savePosition)
+  savePosition()
   cancelOutlineJump()
   cancelTypewriterCenter()
   host.value?.removeEventListener('focusin', onFocus)
@@ -526,12 +612,16 @@ defineExpose({
 <template>
   <div class="markdown-editor" :data-code-theme="themeMode ?? 'system'" :class="{ 'is-live': live && !fallback, 'is-line-focus': focusMode && !fallback }">
     <div v-if="!failed && !focusMode" class="editor-edge-navigation" role="group" aria-label="编辑位置跳转">
-      <button type="button" @click="jumpToDocumentEdge('start')">回到顶部</button>
-      <button type="button" @click="jumpToDocumentEdge('end')">到文末</button>
+      <button type="button" title="回到顶部" aria-label="回到顶部" @click="jumpToDocumentEdge('start')"><AppIcon name="arrow-up" :size="15" /></button>
+      <button type="button" title="到文末" aria-label="到文末" @click="jumpToDocumentEdge('end')"><AppIcon name="arrow-down" :size="15" /></button>
     </div>
     <p v-if="fallback" role="alert" class="editor-fallback-notice">{{ failed ? '编辑器加载失败，原文未改变。请复制原文或退出编辑后重试。' : '实时渲染加载失败，已切换到源码编辑；草稿内容未改变。' }}</p>
     <textarea v-if="failed" :value="modelValue" class="editor-fallback-source" readonly aria-label="编辑器加载失败时的原文" />
-    <div class="editor-code-frame" @focusout="leaveEditor" @pointermove="stopTyping" @pointerdown="stopTyping(); revealControls()">
+    <div class="editor-code-frame" @focusout="leaveEditor" @pointermove="hoverLine" @pointerleave="insertAt = undefined" @pointerdown="stopTyping(); revealControls()">
+      <button v-if="insertAt" class="insert-handle" type="button" title="快捷插入（空行输入 /）" aria-label="快捷插入"
+        :style="{ left: insertAt.left + 'px', top: insertAt.top + 'px' }" @mousedown.prevent @click="openInsert">
+        <AppIcon name="plus" :size="15" />
+      </button>
       <EditorSelectionBar ref="formatBar" @apply="(value, start, end) => replaceSource(value, start, end, true)" />
       <div ref="host" class="editor-code-host" :hidden="failed" @wheel.capture.passive="cancelOutlineJump"
         @pointerdown.capture="cancelOutlineJump" @keydown.capture="cancelOutlineJump" />
@@ -544,14 +634,17 @@ defineExpose({
 </template>
 
 <style scoped>
-.markdown-editor { display: flex; flex-direction: column; }
-.editor-edge-navigation { display: flex; flex: none; justify-content: flex-end; gap: 6px; padding: 4px 12px; }
+.markdown-editor { position: relative; display: flex; flex-direction: column; container-type: inline-size; }
+.editor-edge-navigation {
+  position: absolute; right: 12px; bottom: 16px; z-index: 3; display: flex; flex-direction: column;
+  padding: 2px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-raised);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 6%);
+}
 .editor-edge-navigation button {
-  min-height: 26px;
-  padding: 2px 9px;
-  border: 1px solid var(--border);
+  display: grid; place-items: center; width: 28px; height: 28px; padding: 0;
+  border: none;
   border-radius: 6px;
-  background: var(--surface);
+  background: transparent;
   color: var(--ink);
   font: 12px var(--ui-font);
   cursor: pointer;
@@ -559,10 +652,18 @@ defineExpose({
 .editor-edge-navigation button:hover { background: var(--accent-soft); }
 .editor-edge-navigation button:focus-visible { outline: 2px solid var(--accent); }
 .editor-code-frame { position: relative; flex: 1; min-height: 0; display: flex; }
-.is-line-focus .editor-code-frame { margin-top: 34px; }
-.markdown-editor { container-type: inline-size; }
-@container (max-width: 350px) {
-  .editor-edge-navigation:has(+ .editor-code-frame .format-bar.docked:not([hidden])) { visibility: hidden; }
+.insert-handle {
+  position: absolute; z-index: 4; display: grid; place-items: center; width: 26px; height: 26px;
+  padding: 0; border: 1px solid var(--border); border-radius: 7px; cursor: pointer;
+  background: var(--surface-raised); color: var(--ink);
+}
+.insert-handle:is(:hover, :focus-visible) { background: var(--accent-soft); color: var(--accent); }
+.editor-edge-navigation:has(+ .editor-code-frame :is(.has-text-selection, .cm-tooltip-autocomplete)) { visibility: hidden; }
+@container (max-width: 900px) {
+  .editor-edge-navigation { right: 9px; padding: 1px; }
+  .editor-edge-navigation button { width: 24px; height: 26px; }
+  .editor-code-host :deep(.cm-scroller) { padding-inline-end: 36px; }
+  .is-live .editor-code-host :deep(.cm-scroller) { padding-inline-end: max(0px, calc(36px - 5cqi)); }
 }
 .editor-code-host { flex: 1; min-width: 0; min-height: 0; }
 .editor-code-host :deep(.cm-code-fold-control),

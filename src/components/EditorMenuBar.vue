@@ -118,9 +118,9 @@ function select(item: Item, group: string, nested = false) {
 </template>
 
 <style scoped>
-.editor-menu-bar { position: relative; z-index: 50; display: flex; flex: none; flex-wrap: wrap; gap: 2px; padding-inline: 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.editor-menu-bar { position: relative; z-index: 50; display: flex; flex: none; flex-wrap: wrap; gap: 2px; padding: 2px 12px 5px; border-bottom: 1px solid var(--border); background: var(--surface); }
 .editor-menu-group { position: relative; }
-.editor-menu-trigger { padding: 7px 12px; border-radius: 5px; background: transparent; color: var(--ink); font: 13px var(--ui-font); }
+.editor-menu-trigger { min-height: 28px; padding: 4px clamp(6px, 1vw, 12px); border-radius: 5px; background: transparent; color: color-mix(in srgb, var(--ink) 82%, var(--muted)); font: 13px var(--ui-font); }
 .editor-menu-trigger:hover, .editor-menu-trigger[aria-expanded='true'] { background: var(--accent-soft); }
 .editor-menu-bar :deep(.editor-menu-popover) { min-width: 200px; max-height: min(65vh, 540px); overflow-y: auto; padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); box-shadow: 0 10px 28px #0003; }
 .editor-menu-subpopover { position: fixed; z-index: 1000; min-width: min(220px, calc(100vw - 16px)); max-width: calc(100vw - 16px); max-height: min(65vh, 540px); overflow: auto; padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); box-shadow: 0 10px 28px #0003; }

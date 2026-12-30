@@ -1,7 +1,7 @@
 import { pinTableHeader } from './components/pinTableHeader'
-import { EditorState, Prec, StateField, type EditorSelection, type Range, type Text } from '@codemirror/state'
+import { EditorState, Prec, StateEffect, StateField, type EditorSelection, type Range, type Text } from '@codemirror/state'
 import type { SyntaxNode } from '@lezer/common'
-import { Decoration, EditorView, keymap, WidgetType } from '@codemirror/view'
+import { Decoration, EditorView, keymap, ViewPlugin, WidgetType } from '@codemirror/view'
 import { foldEffect, syntaxTree, unfoldEffect } from '@codemirror/language'
 import { undo, redo, isolateHistory } from '@codemirror/commands'
 import { renderMarkdownFragment } from './parser'
@@ -542,11 +542,12 @@ export function liveMarkdown(options: LiveOptions) {
 
   // CodeMirror reuses the immutable text on selection-only transactions.
   const referenceCache = new WeakMap<Text, ReturnType<typeof parseReferences>>()
-  const build = (state: EditorState, selection: EditorSelection, revealSource = false, composing = false) => {
+  const finishComposition = StateEffect.define<null>()
+  const build = (state: EditorState, selection: EditorSelection, revealSource = false) => {
     const touches = (from: number, to: number) => selection.ranges.some(range =>
       (range.empty || revealSource) && range.from <= to && range.to >= from)
     const touchesInline = (from: number, to: number) => selection.ranges.some(range =>
-      (range.empty || revealSource) && (composing || revealSource ? range.from <= to : range.from < to) && range.to >= from)
+      (range.empty || revealSource) && (revealSource ? range.from <= to : range.from < to) && range.to >= from)
     const ranges: Range<Decoration>[] = []
     const replace = (from: number, to: number) => { if (from < to) ranges.push(Decoration.replace({}).range(from, to)) }
     const replacedNotes: Array<{ from: number; to: number }> = []
@@ -785,12 +786,20 @@ export function liveMarkdown(options: LiveOptions) {
         decorateText(from, node.to)
       }
     } })
-    return { ranges: Decoration.set(ranges, true), selection, revealSource }
+    return { ranges: Decoration.set(ranges, true), selection, revealSource, composing: false }
   }
   const decorations = StateField.define({
     create: state => build(state, state.selection),
     update(value, transaction) {
-      if (transaction.docChanged) return build(transaction.state, transaction.state.selection, false, transaction.isUserEvent('input.type.compose'))
+      // Keep the IME's text node intact while candidates replace each other.
+      if (transaction.isUserEvent('input.type.compose')) {
+        return { ...value, ranges: value.ranges.map(transaction.changes), selection: transaction.newSelection, composing: true }
+      }
+      if (value.composing && !transaction.docChanged) {
+        return transaction.effects.some(effect => effect.is(finishComposition))
+          ? build(transaction.state, transaction.state.selection) : value
+      }
+      if (transaction.docChanged) return build(transaction.state, transaction.state.selection)
       if (transaction.effects.some(effect => effect.is(foldEffect) || effect.is(unfoldEffect))) return build(transaction.state, transaction.state.selection)
       // Keep the text the user clicked in place, including on a collapsed mouse selection.
       if (transaction.isUserEvent('select.pointer')) {
@@ -810,7 +819,25 @@ export function liveMarkdown(options: LiveOptions) {
     },
     provide: field => EditorView.decorations.from(field, value => value.ranges),
   })
-  return [decorations, Prec.highest(EditorView.domEventHandlers({
+  const compositionRefresh = ViewPlugin.define(view => {
+    let frame: number | undefined
+    // The final DOM mutation can arrive after compositionend.
+    function schedule() {
+      if (frame !== undefined || !view.state.field(decorations).composing) return
+      frame = requestAnimationFrame(() => {
+        frame = undefined
+        if (!view.compositionStarted && view.state.field(decorations).composing) {
+          view.dispatch({ effects: finishComposition.of(null) })
+        }
+      })
+    }
+    return {
+      schedule,
+      update() { if (!view.compositionStarted) schedule() },
+      destroy() { if (frame !== undefined) cancelAnimationFrame(frame) },
+    }
+  }, { eventObservers: { compositionend() { this.schedule() } } })
+  return [decorations, compositionRefresh, Prec.highest(EditorView.domEventHandlers({
     keydown(event, view) {
       if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.keyCode === 229 || !completePipeTable(view)) return false
       event.preventDefault()

@@ -16,7 +16,7 @@ const READER_WIDTH_VERSION_KEY = 'moyue:reader-width-v2'
 
 function readSession() {
   try {
-    return JSON.parse(localStorage.getItem(SESSION_KEY) ?? '{}') as { openDocumentIds?: string[]; currentDocumentId?: string | null }
+    return JSON.parse(localStorage.getItem(SESSION_KEY) ?? '{}') as { openDocumentIds?: string[]; recentTabIds?: string[]; currentDocumentId?: string | null }
   } catch {
     return {}
   }
@@ -45,6 +45,7 @@ export const useReaderStore = defineStore('reader', () => {
   const pendingImports = new Map<string, ReaderDocument>()
   const restoredDocuments = new Map<string, Promise<void> | null>()
   let openDocumentRequest = 0
+  const recentTabIds = ref<string[]>([])
   const openDocumentIds = ref<string[]>([])
   const currentDocumentId = ref<string | null>(null)
   const mode = ref<ReaderMode>('normal')
@@ -81,7 +82,7 @@ export const useReaderStore = defineStore('reader', () => {
     try {
       const settings = JSON.parse(localStorage.getItem('moyue:advanced-settings') ?? '{}') as { rememberRecent?: boolean }
       if (settings.rememberRecent === false) { localStorage.removeItem(SESSION_KEY); return }
-      localStorage.setItem(SESSION_KEY, JSON.stringify({ openDocumentIds: openDocumentIds.value, currentDocumentId: currentDocumentId.value }))
+      localStorage.setItem(SESSION_KEY, JSON.stringify({ recentTabIds: recentTabIds.value, openDocumentIds: openDocumentIds.value, currentDocumentId: currentDocumentId.value }))
     } catch (error) {
       // A full browser store must not prevent the current document from opening.
       console.warn('无法保存阅读会话，本次仍继续打开文档', error)
@@ -288,6 +289,7 @@ export const useReaderStore = defineStore('reader', () => {
     const wasCurrent = currentDocumentId.value === id
     if (pendingImports.has(id) || pendingImports.has(document.id)) publishImports()
     documents.value = [...documents.value.filter((item) => item.id !== id && item.id !== document.id), document]
+    recentTabIds.value = recentTabIds.value.map(item => item === id ? document.id : item)
     openDocumentIds.value = openDocumentIds.value.map((item) => item === id ? document.id : item)
     if (wasCurrent) {
       currentDocumentId.value = document.id
@@ -357,6 +359,7 @@ export const useReaderStore = defineStore('reader', () => {
     else {
       documents.value = [parseMarkdown('欢迎开始 · Moyue.md', sample)]
     }
+    recentTabIds.value = (session.recentTabIds ?? []).filter(id => openIds.includes(id))
     openDocumentIds.value = openIds
     if (!openDocumentIds.value.length) openDocumentIds.value = [documents.value[0].id]
     const initialId = initialSavedId ?? openDocumentIds.value[0]
@@ -419,7 +422,10 @@ export const useReaderStore = defineStore('reader', () => {
     const nextMode = mode.value === 'clean' || (options.preserveFocus && mode.value === 'focus') ? mode.value : 'normal'
     if (options.recordRecent !== false) updateHiddenRecentDocuments([], [id])
     if (!openDocumentIds.value.includes(id)) openDocumentIds.value.push(id)
-    if (options.activate !== false) currentDocumentId.value = id
+    if (options.activate !== false) {
+      currentDocumentId.value = id
+      recentTabIds.value = [id, ...recentTabIds.value.filter(item => item !== id)]
+    }
     persistSession()
     if (options.activate === false) return
     activeRegionId.value = null
@@ -453,6 +459,7 @@ export const useReaderStore = defineStore('reader', () => {
     const index = openDocumentIds.value.indexOf(id)
     if (index < 0) return
     const wasCurrent = currentDocumentId.value === id
+    recentTabIds.value = recentTabIds.value.filter(item => item !== id)
     openDocumentIds.value = openDocumentIds.value.filter((item) => item !== id)
     if (!wasCurrent) { persistSession(); return }
     const nextId = openDocumentIds.value[index] ?? openDocumentIds.value[index - 1] ?? null
@@ -474,6 +481,7 @@ export const useReaderStore = defineStore('reader', () => {
     const openIndex = openDocumentIds.value.indexOf(id)
     const wasCurrent = currentDocumentId.value === id
     documents.value = documents.value.filter((item) => item.id !== id)
+    recentTabIds.value = recentTabIds.value.filter(item => item !== id)
     openDocumentIds.value = openDocumentIds.value.filter((item) => item !== id)
     await deleteDocument(id)
     updateHiddenRecentDocuments([], [id])
@@ -524,7 +532,7 @@ export const useReaderStore = defineStore('reader', () => {
 
   const openDocuments = computed(() => openDocumentIds.value.map(documentById).filter((document): document is ReaderDocument => Boolean(document)))
 
-  return { documents, documentById, recentDocuments, openDocuments, openDocumentIds, currentDocumentId, currentDocument, mode, activeRegionId, focusedRegionId, activeHeadingId, selection, progress, annotations, themes, activeThemeId, activeTheme, readerSettings, bootstrap, importFiles, importFolder, addOpenedFiles, reloadDocument, replaceDocumentSource, renameDocument, openDocument, refreshDocumentIfRestored, closeDocument, removeDocument, removeRecentDocuments: (ids: readonly string[]) => updateHiddenRecentDocuments(ids), setProgress, setFocusedRegion, clearFocusedRegion, focusRegion, clearFocus, setMode, addAnnotation, removeAnnotation, applyTheme, installTheme, updateSettings, getDocumentAssets: (id: string) => documentAssets.get(id) ?? {} }
+  return { documents, documentById, recentDocuments, recentTabIds, openDocuments, openDocumentIds, currentDocumentId, currentDocument, mode, activeRegionId, focusedRegionId, activeHeadingId, selection, progress, annotations, themes, activeThemeId, activeTheme, readerSettings, bootstrap, importFiles, importFolder, addOpenedFiles, reloadDocument, replaceDocumentSource, renameDocument, openDocument, refreshDocumentIfRestored, closeDocument, removeDocument, removeRecentDocuments: (ids: readonly string[]) => updateHiddenRecentDocuments(ids), setProgress, setFocusedRegion, clearFocusedRegion, focusRegion, clearFocus, setMode, addAnnotation, removeAnnotation, applyTheme, installTheme, updateSettings, getDocumentAssets: (id: string) => documentAssets.get(id) ?? {} }
 })
 
 function readSettings() {

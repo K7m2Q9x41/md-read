@@ -189,6 +189,22 @@ describe('restoring saved reader documents', () => {
     expect(store.documents.find(item => item.path === first.path)?.source).toBe('# Latest')
   })
 
+  it('tracks tab visits independently of tab position and background opens', async () => {
+    const store = useReaderStore()
+    const a = parseMarkdown('a/first.md', '# First')
+    const b = parseMarkdown('b/second.md', '# Second')
+    const c = parseMarkdown('c.md', '# Third')
+    store.documents = [a, b, c]
+    await store.openDocument(a.id)
+    await store.openDocument(b.id)
+    await store.openDocument(a.id)
+    await store.openDocument(c.id, { activate: false })
+    expect(store.openDocumentIds).toEqual([a.id, b.id, c.id])
+    expect(store.recentTabIds).toEqual([a.id, b.id])
+    await store.closeDocument(b.id)
+    expect(store.recentTabIds).toEqual([a.id])
+  })
+
   it('keeps cleared recent entries hidden across restoration and shows them when reopened', async () => {
     vi.stubGlobal('document', {
       documentElement: { style: { setProperty: vi.fn() } },
@@ -209,6 +225,7 @@ describe('restoring saved reader documents', () => {
     vi.mocked(loadDocumentSnapshotsAsync).mockResolvedValue([first, second])
     const restored = useReaderStore(createPinia())
     await restored.bootstrap()
+    expect(restored.recentTabIds).toEqual([first.id])
     expect(restored.recentDocuments).toEqual([])
     expect(restored.currentDocument?.id).toBe(first.id)
     await restored.openDocument(first.id)
