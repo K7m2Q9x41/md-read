@@ -94,6 +94,8 @@ import { createEditorSaveQueue, EditorSyncError } from './editorSaveQueue'
 import { useComparisonEditor } from './useComparisonEditor'
 import { startupStylesReady } from './startup'
 import { activeAppDialog, chooseAppOption, confirmAppAction, promptAppText } from './appDialog'
+import { isPdfFile, pickPdfFile } from './fileService'
+import type { GeneratedPdfOutline } from './pdfOutline'
 import { submitOnEnter } from './submitOnEnter'
 import { useKnowledgeIndex } from './useKnowledgeIndex'
 import { useKnowledgeVoice } from './useKnowledgeVoice'
@@ -140,7 +142,7 @@ const ViewerCode = defineAsyncComponent(() => import('./components/ViewerCode.vu
 const ComparisonDocumentEditor = defineAsyncComponent(() => import('./components/ComparisonDocumentEditor.vue'))
 
 type View = 'library' | 'reader' | 'clipboard' | 'favorites' | 'knowledge' | 'notes' | 'themes' | 'settings'
-type BusyAction = 'file' | 'folder' | 'drop' | 'paste' | 'paste-save' | 'paste-image' | 'pandoc' | 'delete' | null
+type BusyAction = 'file' | 'pdf' | 'folder' | 'drop' | 'paste' | 'paste-save' | 'paste-image' | 'pandoc' | 'delete' | null
 type FileSyncState = 'idle' | 'syncing' | 'updated' | 'error'
 type FileSortMode = FileTreeSortMode
 type SearchScope = 'all' | 'current'
@@ -300,6 +302,7 @@ type AdvancedSettings = {
   relativeImagePathPrefix: boolean
 }
 const RECENT_FOLDERS_KEY = 'moyue:recent-folders'
+const PDF_HISTORY_KEY = 'moyue:pdf-history'
 const FAVORITES_KEY = 'moyue:favorites'
 const KNOWLEDGE_DOCUMENTS_KEY = 'moyue:knowledge-documents'
 const KNOWLEDGE_ANSWER_MODE_KEY = 'moyue:knowledge-answer-mode'
@@ -340,6 +343,30 @@ function readRecentFolders(): RecentFolder[] {
       if (typeof folder.path !== 'string' || !folder.path.trim() || !Number.isFinite(openedAt)) return []
       return [{ path: folder.path, pinned: Boolean(folder.pinned), openedAt }]
     }).slice(0, 12)
+  } catch { return [] }
+}
+type PdfHistoryEntry = {
+  path: string
+  title: string
+  position: { page: number; scale: string }
+  updatedAt: number
+}
+function readPdfHistory(): PdfHistoryEntry[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(PDF_HISTORY_KEY) ?? '[]')
+    if (!Array.isArray(value)) return []
+    return value.flatMap(entry => {
+      if (!entry || typeof entry !== 'object') return []
+      const item = entry as Partial<PdfHistoryEntry> & { position?: Partial<PdfHistoryEntry['position']> }
+      const page = item.position?.page
+      const scale = item.position?.scale
+      const updatedAt = item.updatedAt
+      const validPage = typeof page === 'number' && Number.isInteger(page) && page >= 1 ? page : undefined
+      if (typeof item.path !== 'string' || !item.path.trim() || typeof item.title !== 'string'
+        || validPage === undefined || typeof scale !== 'string'
+        || typeof updatedAt !== 'number' || !Number.isFinite(updatedAt)) return []
+      return [{ path: item.path, title: item.title, position: { page: validPage, scale }, updatedAt }]
+    }).sort((left, right) => right.updatedAt - left.updatedAt).slice(0, 30)
   } catch { return [] }
 }
 function readStoredIds(key: string) {
@@ -468,6 +495,29 @@ const customProvider = ref('')
 const translationProviderBusy = ref(true)
 const translationProviderError = ref('')
 const busyAction = ref<BusyAction>(null)
+type PdfTab = { id: string; title: string; path: string; source: string | File; position: { page: number; scale: string }; generatedOutline?: GeneratedPdfOutline }
+const pdfTabs = shallowRef<PdfTab[]>([])
+const pdfHistory = ref<PdfHistoryEntry[]>(advancedSettings.value.rememberRecent ? readPdfHistory() : [])
+const activePdfId = ref<string>()
+const activePdf = computed(() => pdfTabs.value.find(tab => tab.id === activePdfId.value))
+const sidebarDocumentPath = computed(() => activePdf.value?.path ?? store.currentDocument?.path ?? '')
+const PdfReader = shallowRef<typeof import('./components/PdfReader.vue')['default']>()
+const pdfReader = ref<InstanceType<typeof import('./components/PdfReader.vue')['default']>>()
+const pdfOutline = shallowRef<{ id: string; headings: HeadingItem[] | null; generated: boolean }>()
+const activePdfHeadings = computed(() => pdfOutline.value?.id === activePdfId.value ? pdfOutline.value?.headings : undefined)
+const detectingPdfOutline = ref(false)
+const pdfOcrProgress = ref<{ id: string; completed: number; total: number }>()
+const pdfOutlineQuery = ref('')
+const pdfCollapsedOutlineIds = ref(new Set<string>())
+watch(activePdfId, () => {
+  pdfOutline.value = undefined
+  detectingPdfOutline.value = false
+  pdfOcrProgress.value = undefined
+  pdfOutlineQuery.value = ''
+  pdfCollapsedOutlineIds.value = new Set()
+})
+const closedPdfTabs = new Map<string, PdfTab>()
+let nextPdfId = 0
 const exporting = ref(false)
 type DocumentIssue = {
   documentId: string
@@ -487,7 +537,7 @@ const leftPanelTab = ref<'files' | 'outline'>('files')
 const contextPanelOpen = ref(false)
 const outlineQuery = ref('')
 const fileBrowserMode = ref<'list' | 'tree'>('tree')
-const sidebarFilter = ref<'markdown' | 'all' | 'hidden' | 'glob'>('markdown')
+const sidebarFilter = ref<'markdown' | 'pdf' | 'all' | 'hidden' | 'glob'>('markdown')
 const sidebarGlob = ref('*.md')
 const savedFileSort = localStorage.getItem('moyue:file-sort') as FileSortMode | null
 const fileSort = ref<FileSortMode>(savedFileSort && ['name', 'natural', 'created', 'modified', 'size'].includes(savedFileSort) ? savedFileSort : 'name')
@@ -497,7 +547,7 @@ const filesystemTreeTarget = ref('')
 const fileTreePanel = ref<HTMLElement>()
 const fileListPanel = ref<HTMLElement>()
 useRowSelection(fileTreePanel, () => filesystemTreeTarget.value, directoryOf)
-useRowSelection(fileListPanel, () => store.currentDocument?.path, directoryOf)
+useRowSelection(fileListPanel, () => sidebarDocumentPath.value, directoryOf)
 const filesystemTreeScope = ref<'system' | 'workspace'>('workspace')
 const filesystemTreeSessionKey = 'moyue:filesystem-tree'
 const restoringFilesystemRoot = shallowRef<FileSystemTreeNode>()
@@ -509,7 +559,7 @@ const filesystemFiles = ref<WorkspaceFile[]>([])
 const filesystemFilesDirectory = ref<string | null>(null)
 const tabListOpen = ref(false)
 const dualDocumentMode = ref(false)
-const showSecondDocument = computed(() => dualDocumentMode.value && store.openDocuments.length > 1)
+const showSecondDocument = computed(() => !activePdfId.value && dualDocumentMode.value && store.openDocuments.length > 1)
 const leftDocumentWidth = ref(50)
 const activeDocumentOnRight = ref(false)
 const comparisonDocumentId = ref<string>()
@@ -553,6 +603,23 @@ watch(readerTabScroll, (strip, _, onCleanup) => {
 }, { flush: 'post' })
 const tabSearchQuery = ref('')
 const recentlyClosedTabs = ref<string[]>([])
+watch(recentlyClosedTabs, ids => {
+  for (const id of closedPdfTabs.keys()) if (!ids.includes(id)) closedPdfTabs.delete(id)
+})
+const readerTabOrder = ref<string[]>([])
+watch([() => store.openDocumentIds.slice(), pdfTabs], ([markdownIds, pdfs]) => {
+  const ids = [...markdownIds, ...pdfs.map(tab => tab.id)]
+  readerTabOrder.value = [...readerTabOrder.value.filter(id => ids.includes(id)), ...ids.filter(id => !readerTabOrder.value.includes(id))]
+}, { immediate: true, flush: 'sync' })
+const readerTabs = computed(() => {
+  const tabs = new Map([...store.openDocuments, ...pdfTabs.value].map(tab => [tab.id, tab]))
+  return readerTabOrder.value.flatMap(id => {
+    const tab = tabs.get(id)
+    return tab ? [tab] : []
+  })
+})
+const activeReaderTabId = computed(() => activePdfId.value ?? store.currentDocumentId)
+watch(activeReaderTabId, revealCurrentReaderTab, { flush: 'post' })
 const tabContextMenu = ref<{ documentId: string; x: number; y: number } | null>(null)
 const fileContextMenu = ref<{ file: FileTreeEntry; x: number; y: number; choosingAncestor?: boolean } | null>(null)
 const fileContextMenuElement = ref<HTMLElement | null>(null)
@@ -853,11 +920,11 @@ const currentAnnotationsByRegion = computed(() => {
 })
 const filteredOpenDocuments = computed(() => {
   const needle = tabSearchQuery.value.trim().toLowerCase()
-  if (!needle) return store.openDocuments
-  return store.openDocuments.filter((document) => `${document.title} ${document.path}`.toLowerCase().includes(needle))
+  if (!needle) return readerTabs.value
+  return readerTabs.value.filter((document) => `${document.title} ${document.path}`.toLowerCase().includes(needle))
 })
 const groupedOpenDocuments = computed(() => {
-  const groups = new Map<string, ReaderDocument[]>()
+  const groups = new Map<string, (typeof readerTabs.value)[number][]>()
   for (const document of filteredOpenDocuments.value.slice().reverse()) {
     const directory = directoryOf(document.path)
     const group = groups.get(directory)
@@ -871,11 +938,10 @@ const groupedOpenDocuments = computed(() => {
   return documents.length ? [{ directory: '最近访问', documents, recent: true }, ...folders] : folders
 })
 const libraryNow = ref(Date.now())
-watch(view, (page, previous, onCleanup) => {
-  if (page !== 'library') return
+function flushReaderPosition() {
   // The scroll event can still be waiting for its animation frame or debounce.
   const viewport = readerViewport.value
-  if (previous === 'reader' && viewport && store.currentDocumentId && !editorOpen.value && !citationVisit.value &&
+  if (viewport && store.currentDocumentId && !editorOpen.value && !citationVisit.value &&
       ['markdown', 'split'].includes(readerDisplayMode.value) && viewport.scrollHeight > viewport.clientHeight) {
     cancelReaderHighlight()
     invalidateRegionLayout()
@@ -883,6 +949,10 @@ watch(view, (page, previous, onCleanup) => {
     commitReaderScroll(viewport, store.currentDocumentId, currentViewportPercent())
   }
   void readingProgress.flush()
+}
+watch(view, (page, previous, onCleanup) => {
+  if (page !== 'library') return
+  if (previous === 'reader') flushReaderPosition()
   libraryNow.value = Date.now()
   const timer = window.setInterval(() => { libraryNow.value = Date.now() }, 60000)
   onCleanup(() => window.clearInterval(timer))
@@ -890,6 +960,12 @@ watch(view, (page, previous, onCleanup) => {
 const recentEntries = computed(() => store.recentDocuments
   .map(doc => recentEntry(doc, store.progress[doc.id] ?? getLocalProgress(doc.id)))
   .sort((a, b) => b.updatedAt - a.updatedAt))
+const filteredPdfHistory = computed(() => {
+  const needle = librarySearchTerm.value
+  const entries = pdfHistory.value.slice().sort((a, b) => b.updatedAt - a.updatedAt)
+  if (!needle) return entries
+  return entries.filter(entry => `${entry.title} ${normalizedPath(entry.path)}`.toLowerCase().includes(needle))
+})
 const filteredLibraryDocuments = computed(() => {
   const needle = librarySearchTerm.value
   if (!needle) return recentEntries.value
@@ -1079,9 +1155,9 @@ const {
   toggleOutlinePanel, scheduleOutlinePanelPreview, enterOutlinePanel, leaveOutlinePanel,
   scheduleOutlinePanelPreviewClose, closeOutlinePanelPreview, setOutlinePanelResizing,
 } = useOutlinePanel(view, readerSidebarAvailable, editorOpen)
-const readerContextVisible = computed(() => contextPanelOpen.value && readerSidebarAvailable.value && readerDisplayMode.value !== 'html' && !hasWebPreviews.value)
+const readerContextVisible = computed(() => !activePdfId.value && contextPanelOpen.value && readerSidebarAvailable.value && readerDisplayMode.value !== 'html' && !hasWebPreviews.value)
 const readerWebPreviewColumns = computed(() => {
-  if (!hasWebPreviews.value) return undefined
+  if (!activePdfId.value && !hasWebPreviews.value) return undefined
   return readerSidebarAvailable.value && !outlinePanelCollapsed.value
     ? 'min(44%, var(--outline-panel-width)) minmax(0, 1fr) 0px'
     : 'minmax(0, 1fr)'
@@ -1801,12 +1877,14 @@ function removeSavedRecentFolder(path: string) {
 }
 async function clearRecentReading() {
   const ids = store.recentDocuments.map((document) => document.id)
-  if (!ids.length || !(await confirmAppAction({
+  const pdfCount = pdfHistory.value.length
+  if (!(ids.length + pdfCount) || !(await confirmAppAction({
     title: '清空最近阅读？',
-    description: `将移除全部 ${ids.length} 条最近阅读记录。原文件、收藏、批注和阅读进度都会保留。`,
+    description: `将移除全部 ${ids.length + pdfCount} 条最近阅读记录。原文件、收藏和 Markdown 阅读进度会保留，PDF 的历史页码会清除。`,
     confirmLabel: '清空记录',
   }))) return
   store.removeRecentDocuments(ids)
+  pdfHistory.value = []
 }
 function isHiddenFile(name: string) { return name.startsWith('.') || name.startsWith('~$') }
 function globRegExp(glob: string) {
@@ -1819,9 +1897,10 @@ function matchesSidebarFilter(name: string) {
   if (sidebarFilter.value === 'all') return !hidden
   if (sidebarFilter.value === 'hidden') return markdown || hidden
   if (sidebarFilter.value === 'glob') return globRegExp(sidebarGlob.value).test(name)
+  if (sidebarFilter.value === 'pdf') return isPdfFile(name) && !hidden
   return markdown && !hidden
 }
-const currentDirectory = computed(() => directoryOf(store.currentDocument?.path ?? ''))
+const currentDirectory = computed(() => directoryOf(sidebarDocumentPath.value))
 const currentDirectoryLabel = computed(() => currentDirectory.value === '当前工作区' ? currentDirectory.value : currentDirectory.value.split('/').filter(Boolean).pop() || currentDirectory.value)
 function compareWorkspaceFiles(left: FileTreeEntry, right: FileTreeEntry) {
   if (fileSort.value === 'natural') return left.name.localeCompare(right.name, 'zh-CN', { numeric: true, sensitivity: 'base' })
@@ -1833,10 +1912,19 @@ function compareWorkspaceFiles(left: FileTreeEntry, right: FileTreeEntry) {
   if (fileSort.value === 'size') return (right.size ?? 0) - (left.size ?? 0) || left.name.localeCompare(right.name, 'zh-CN')
   return left.name.localeCompare(right.name, 'zh-CN')
 }
+const workspaceFiles = computed<FileTreeEntry[]>(() => {
+  const files = new Map<string, FileTreeEntry>()
+  for (const document of store.documents) {
+    files.set(filePathKey(document.path), { path: document.path, name: fileNameOf(document.path), documentId: document.id })
+  }
+  for (const pdf of pdfTabs.value) {
+    const key = filePathKey(pdf.path)
+    if (!files.has(key)) files.set(key, { path: pdf.path, name: pdf.title })
+  }
+  return [...files.values()]
+})
 const currentDirectoryFiles = computed(() => {
-  const cached = store.documents
-    .filter(document => filePathKey(directoryOf(document.path)) === filePathKey(currentDirectory.value))
-    .map(document => ({ path: document.path, name: fileNameOf(document.path), documentId: document.id }))
+  const cached = workspaceFiles.value.filter(file => filePathKey(directoryOf(file.path)) === filePathKey(currentDirectory.value))
   const disk = filesystemFilesDirectory.value === currentDirectory.value ? filesystemFiles.value : null
   return directoryFiles(cached, disk).filter(file => matchesSidebarFilter(file.name)).sort(compareWorkspaceFiles)
 })
@@ -4976,9 +5064,9 @@ function onFullscreenChange() {
 }
 
 function switchDocument(delta: number) {
-  const ids = store.openDocumentIds
-  if (ids.length < 2 || !store.currentDocumentId) return
-  const index = ids.indexOf(store.currentDocumentId)
+  const ids = readerTabOrder.value
+  if (ids.length < 2 || !activeReaderTabId.value) return
+  const index = ids.indexOf(activeReaderTabId.value)
   const next = ids[(index + delta + ids.length) % ids.length]
   if (next) void chooseDocument(next)
 }
@@ -5107,14 +5195,16 @@ function sortFilesystemTree(node: FileSystemTreeNode) {
   for (const child of node.children) sortFilesystemTree(child)
 }
 
-function createWorkspaceTree(targetPath = store.currentDocument?.path ?? ''): FileSystemTreeNode {
+function createWorkspaceTree(targetPath = sidebarDocumentPath.value): FileSystemTreeNode {
   const directory = fileDirectoryPath(targetPath)
   const root = createFilesystemNode(directory || '@current-document', directory ? folderNameOf(directory) : '当前文档', true)
   root.expanded = true
   root.children = []
   const directories = new Map<string, FileSystemTreeNode>([['', root]])
-  for (const document of store.documents) {
-    const path = relativeDocumentTreePath(document.path, targetPath)
+  for (const file of workspaceFiles.value) {
+    if (!matchesSidebarFilter(file.name)) continue
+    const localPdf = !directory && !file.documentId && !fileDirectoryPath(file.path)
+    const path = localPdf ? file.name : relativeDocumentTreePath(file.path, targetPath)
     if (path === null) continue
     const parts = path.split('/').filter(Boolean)
     if (!parts.length) continue
@@ -5130,7 +5220,7 @@ function createWorkspaceTree(targetPath = store.currentDocument?.path ?? ''): Fi
       }
       parent = directory
     }
-    parent.children?.push({ ...createFilesystemNode(document.path, fileNameOf(path), false), documentId: document.id })
+    parent.children?.push({ ...createFilesystemNode(file.path, fileNameOf(path), false), documentId: file.documentId })
   }
   function sortAndReveal(node: FileSystemTreeNode) {
     node.expanded = node === root
@@ -5280,6 +5370,7 @@ async function openFileContextEntry() {
     await toggleFileContextDirectory(file)
     return
   }
+  if (isPdfFile(file.name)) { await openFileTreeEntry(file); return }
   if (showSecondDocument.value) fileOpenTarget.value = 'primary'
   await openFileTreeEntry(file)
 }
@@ -5389,6 +5480,7 @@ function showDocumentList() {
   fileContextMenu.value = null
   fileBrowserMode.value = 'list'
   leftPanelTab.value = 'files'
+  void refreshFileTree()
   notify('已切换到文档列表')
 }
 
@@ -5530,8 +5622,8 @@ async function showDocumentTreeForEntry(file: FileTreeEntry) {
 }
 
 async function showDocumentTree() {
-  const document = store.currentDocument
-  const file = fileContextMenu.value?.file ?? (document ? { path: document.path, name: fileNameOf(document.path) } : null)
+  const path = sidebarDocumentPath.value
+  const file = fileContextMenu.value?.file ?? (path ? { path, name: fileNameOf(path) } : null)
   if (!file) return
   await showDocumentTreeForEntry(file)
 }
@@ -5553,8 +5645,9 @@ async function openFilesystemTreeNode(node: FileSystemTreeNode) {
     await toggleFilesystemNode(node)
     return
   }
+  if (isPdfFile(node.name)) { await openFileTreeEntry(node); return }
   if (!/\.(md|markdown|qmd)$/i.test(node.name)) {
-    notify('当前阅读器只支持打开 Markdown 文件')
+    notify('请选择 Markdown、Quarto 或 PDF 文件')
     return
   }
   await openSidebarFile({ path: node.path, name: node.name, documentId: node.documentId })
@@ -5778,8 +5871,8 @@ function onTabAuxClick(event: MouseEvent, documentId: string) {
 }
 
 function hasTabsToRight(documentId: string) {
-  const index = store.openDocumentIds.indexOf(documentId)
-  return index >= 0 && index < store.openDocumentIds.length - 1
+  const index = readerTabOrder.value.indexOf(documentId)
+  return index >= 0 && index < readerTabOrder.value.length - 1
 }
 
 async function runTabMenuAction(action: string) {
@@ -5796,20 +5889,26 @@ async function runTabMenuAction(action: string) {
     return
   }
   const ids = action === 'close-others'
-    ? store.openDocumentIds.filter((id) => id !== documentId)
-    : store.openDocumentIds.slice(store.openDocumentIds.indexOf(documentId) + 1)
+    ? readerTabOrder.value.filter((id) => id !== documentId)
+    : readerTabOrder.value.slice(readerTabOrder.value.indexOf(documentId) + 1)
   for (const id of ids) await closeDocument(id)
 }
 
 async function reopenLastClosedTab() {
   closeTabMenus()
-  const documentId = recentlyClosedTabs.value.shift()
-  if (!documentId || !store.documents.some((document) => document.id === documentId)) {
+  const documentId = recentlyClosedTabs.value[0]
+  const pdf = documentId ? closedPdfTabs.get(documentId) : undefined
+  if (!documentId || (!pdf && !store.documents.some(document => document.id === documentId))) {
+    recentlyClosedTabs.value = recentlyClosedTabs.value.slice(1)
     notify('没有可重新打开的标签')
     return
   }
-  await chooseDocument(documentId)
-  notify('已重新打开上一个标签')
+  const opened = pdf ? await activatePdfTab(pdf) : await chooseDocument(documentId)
+  if (opened) {
+    closedPdfTabs.delete(documentId)
+    recentlyClosedTabs.value = recentlyClosedTabs.value.filter(id => id !== documentId)
+    notify('已重新打开上一个标签')
+  }
 }
 
 function onTabOutsideClick(event: MouseEvent) {
@@ -5966,7 +6065,14 @@ watch(advancedSettings, (settings) => {
   if (!settings.rememberRecent) {
     localStorage.removeItem('moyue:reader-session')
     localStorage.removeItem(RECENT_FOLDERS_KEY)
+    localStorage.removeItem(PDF_HISTORY_KEY)
     recentFolders.value = []
+    pdfHistory.value = []
+  }
+}, { deep: true })
+watch(pdfHistory, (entries) => {
+  if (advancedSettings.value.rememberRecent) {
+    localStorage.setItem(PDF_HISTORY_KEY, JSON.stringify(entries.filter(entry => hasRealFilesystemPath(entry.path)).slice(0, 30)))
   }
 }, { deep: true })
 watch(() => advancedSettings.value.remoteImagePrivacy, () => {
@@ -5990,12 +6096,23 @@ watch(() => {
 })
 watch([sidebarFilter, sidebarGlob], async () => {
   const root = filesystemTree.value
-  if (fileBrowserMode.value !== 'tree' || filesystemTreeScope.value !== 'system' || !root) return
+  if (fileBrowserMode.value !== 'tree' || !root) return
+  if (filesystemTreeScope.value === 'workspace') {
+    filesystemTree.value = createWorkspaceTree()
+    return
+  }
   root.children = null
   await revealFilesystemTarget(root, filesystemTreeTarget.value)
 })
+watch(pdfTabs, () => {
+  if (fileBrowserMode.value === 'tree' && filesystemTreeScope.value === 'workspace' && filesystemTree.value) filesystemTree.value = createWorkspaceTree()
+})
 watch(() => store.mode, (mode) => { if (mode !== 'focus') stopFocusTimer() })
-watch(() => store.currentDocument?.path, (path) => { fileSyncState.value = 'idle'; readerScrollTargetId = null; readerOutlineNavigation.clear(); outlineQuery.value = ''; selectedFilePaths.value = []; invalidateRegionLayout(); void refreshFileTree(); if (path) { rememberFolder(directoryOf(path)); void syncFilesystemTreeTarget(path) } }, { immediate: true })
+watch(() => store.currentDocument?.path, (path) => { fileSyncState.value = 'idle'; readerScrollTargetId = null; readerOutlineNavigation.clear(); outlineQuery.value = ''; selectedFilePaths.value = []; invalidateRegionLayout(); if (path) rememberFolder(directoryOf(path)) }, { immediate: true })
+watch(sidebarDocumentPath, path => {
+  void refreshFileTree()
+  if (path) void syncFilesystemTreeTarget(path)
+}, { immediate: true })
 watch(currentDirectory, () => { void syncDirectoryWatcher() }, { immediate: true })
 watch(currentDirectoryFiles, (files) => {
   const available = new Set(files.filter(isBatchDeletableFile).map((file) => filePathKey(file.path)))
@@ -6208,16 +6325,23 @@ function onKeydown(event: KeyboardEvent) {
     const isZoomOut = event.key === '-' || event.key === '_' || event.key === 'Subtract' || event.code === 'Minus' || event.code === 'NumpadSubtract'
     if (isZoomIn || isZoomOut) {
       event.preventDefault()
-      changeReaderZoom(isZoomIn ? 1 : -1)
+      if (activePdfId.value) pdfReader.value?.zoomBy(isZoomIn ? 1 : -1)
+      else changeReaderZoom(isZoomIn ? 1 : -1)
       return
     }
   }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'p') { event.preventDefault(); openQuickOpen(); return }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openSearch('all'); return }
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); openSearch('current'); return }
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+    event.preventDefault()
+    if (view.value === 'reader' && activePdfId.value) pdfReader.value?.focusSearch()
+    else openSearch('current')
+    return
+  }
   if ((event.ctrlKey || event.metaKey) && event.key === 'Tab' && view.value === 'reader') { event.preventDefault(); switchDocument(event.shiftKey ? -1 : 1); return }
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'w' && view.value === 'reader' && store.currentDocumentId && !isTypingTarget(event.target)) { event.preventDefault(); void closeDocument(store.currentDocumentId); return }
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'w' && view.value === 'reader' && activeReaderTabId.value && !isTypingTarget(event.target)) { event.preventDefault(); void closeDocument(activeReaderTabId.value); return }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'o' && !isTypingTarget(event.target)) { event.preventDefault(); void openFile(); return }
+  if (view.value === 'reader' && activePdfId.value) return
   if (event.key === 'Escape') {
     event.preventDefault()
     if (selectionToolbar.value) dismissSelectionToolbar()
@@ -6282,6 +6406,66 @@ function moveReaderRegion(delta: number) {
     const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight)
     viewport.scrollTop = Math.min(maxScroll, Math.max(0, targetTop))
   })
+}
+
+async function activatePdfTab(tab: PdfTab) {
+  if (comparisonDraft.value && !(await closeComparisonEditor())) return false
+  if (editorOpen.value && !(await closeEditor())) return false
+  const reader = PdfReader.value ?? (await import('./components/PdfReader.vue')).default
+  PdfReader.value = reader
+  if (!activePdfId.value) flushReaderPosition()
+  if (store.mode !== 'normal') exitFocusMode()
+  if (!pdfTabs.value.some(item => item.id === tab.id)) pdfTabs.value = [...pdfTabs.value, tab]
+  activePdfId.value = tab.id
+  view.value = 'reader'
+  return true
+}
+
+function rememberPdfPosition(id: string, position: PdfTab['position']) {
+  const tab = pdfTabs.value.find(item => item.id === id) ?? closedPdfTabs.get(id)
+  if (tab) {
+    tab.position = position
+    rememberPdfHistory(tab)
+  }
+}
+
+function showPdfOutline(id: string, headings: HeadingItem[] | null, generated?: GeneratedPdfOutline) {
+  const tab = activePdf.value
+  if (tab?.id !== id) return
+  detectingPdfOutline.value = false
+  pdfOcrProgress.value = undefined
+  if (generated) tab.generatedOutline = generated
+  pdfOutline.value = { id, headings, generated: Boolean(generated) }
+}
+
+function showPdfOcrProgress(id: string, completed: number, total: number) {
+  if (activePdfId.value !== id) return
+  detectingPdfOutline.value = true
+  pdfOcrProgress.value = { id, completed, total }
+}
+
+async function openPdf(file?: string | File) {
+  if (busyAction.value) return
+  busyAction.value = 'pdf'
+  try {
+    const selected = file ?? await pickPdfFile()
+    if (!selected) return
+    const existing = pdfTabs.value.find(tab => tab.source === selected ||
+      (typeof tab.source === 'string' && typeof selected === 'string' && filePathKey(tab.source) === filePathKey(selected)))
+    const path = typeof selected === 'string' ? selected : selected.name
+    const history = typeof selected === 'string'
+      ? pdfHistory.value.find(item => filePathKey(item.path) === filePathKey(path))
+      : undefined
+    const tab = existing ?? {
+      id: `pdf-tab-${++nextPdfId}`, path, title: fileNameOf(path), source: selected, position: { page: 1, scale: 'page-width' },
+      ...(history ? { position: { ...history.position } } : {}),
+    }
+    await activatePdfTab(tab)
+    rememberPdfHistory(tab)
+  } catch (error) {
+    console.error('PDF reader:', error)
+    notify('打开 PDF 失败，请确认文件可读取后重试')
+  } finally { busyAction.value = null }
 }
 
 async function openFile() {
@@ -6378,6 +6562,7 @@ function insertDroppedMedia(target: NonNullable<EditorInputTarget>, markup: stri
 }
 async function importNativeDroppedPaths(paths: string[], inComparison: boolean, x: number, y: number) {
   if (busyAction.value) return
+  const pdf = paths.find(isPdfFile)
   const draft = inComparison ? comparisonDraft.value : undefined
   const comparisonInput = inComparison ? comparisonSurface.value?.input : undefined
   const document = inComparison ? draft?.document : store.currentDocument
@@ -6404,7 +6589,7 @@ async function importNativeDroppedPaths(paths: string[], inComparison: boolean, 
     return
   }
   const markdownPaths = paths.filter((path) => /\.(md|markdown|qmd)$/i.test(path))
-  if (!markdownPaths.length) { notify('请拖入 .md、.markdown 或 .qmd 文件'); return }
+  if (!markdownPaths.length) { if (pdf) await openPdf(pdf); else notify('请拖入 Markdown、Quarto 或 PDF 文件'); return }
   if (busyAction.value) return
   busyAction.value = 'drop'
   try {
@@ -6414,6 +6599,7 @@ async function importNativeDroppedPaths(paths: string[], inComparison: boolean, 
   } catch (error) {
     notify(error instanceof Error ? error.message : '导入文档失败')
   } finally { busyAction.value = null }
+  if (pdf) await openPdf(pdf)
 }
 async function onDrop(event: DragEvent) {
   if (!event.dataTransfer?.files.length) return
@@ -6423,6 +6609,8 @@ async function onDrop(event: DragEvent) {
   if (busyAction.value) return
   const droppedFiles = Array.from(event.dataTransfer?.files ?? [])
   const files = droppedFiles.filter((file) => /\.(md|markdown|qmd)$/i.test(file.name))
+  const pdf = droppedFiles.find(file => isPdfFile(file.name))
+  if (pdf && !files.length) { await openPdf(pdf); return }
   const images = droppedFiles.filter(file => browserDroppedImage.test(file.type))
   if (!isTauriRuntime() && !files.length && images.length && advancedSettings.value.dropBehavior === 'insert'
     && event.target instanceof Element && event.target.closest('.markdown-editor')) {
@@ -6442,7 +6630,7 @@ async function onDrop(event: DragEvent) {
       return
     }
   }
-  if (!files.length) { notify('请拖入 .md、.markdown 或 .qmd 文件'); return }
+  if (!files.length) { notify('请拖入 Markdown、Quarto 或 PDF 文件'); return }
   busyAction.value = 'drop'
   try {
     const assets = createBrowserAssetMap(droppedFiles)
@@ -6451,6 +6639,7 @@ async function onDrop(event: DragEvent) {
   } catch (error) {
     notify(error instanceof Error ? error.message : '导入文档失败')
   } finally { busyAction.value = null }
+  if (pdf) await openPdf(pdf)
 }
 
 async function openAssociatedMarkdown(path: string) {
@@ -6489,11 +6678,13 @@ async function bindNativeFileDrop() {
 function openImportedFiles(files: OpenedFile[], options: { persist?: boolean } = {}) {
   return store.addOpenedFiles(files, {
     ...options,
-    activate: id => editorOpen.value || comparisonDraft.value ? chooseDocument(id) : store.openDocument(id),
+    activate: id => editorOpen.value || comparisonDraft.value || activePdfId.value ? chooseDocument(id) : store.openDocument(id),
   })
 }
 
 async function chooseDocument(id: string, mode?: 'read' | 'edit') {
+  const pdf = pdfTabs.value.find(tab => tab.id === id)
+  if (pdf) return activatePdfTab(pdf)
   const switchPane = showSecondDocument.value && id !== store.currentDocumentId && id === comparisonDocumentId.value
   const nextActiveSide = switchPane ? !activeDocumentOnRight.value : activeDocumentOnRight.value
   const switchingEditor = editorOpen.value && id !== editorDocumentId.value
@@ -6506,6 +6697,7 @@ async function chooseDocument(id: string, mode?: 'read' | 'edit') {
   }
   await store.openDocument(id, { preserveFocus: true })
   if (store.currentDocumentId !== id) return false
+  activePdfId.value = undefined
   if (switchPane && showSecondDocument.value) activeDocumentOnRight.value = nextActiveSide
   view.value = 'reader'
   await nextTick()
@@ -6531,7 +6723,7 @@ async function chooseQuickOpenResult(file: FileTreeEntry) {
   await openFileTreeEntry(file)
 }
 async function refreshFileTree() {
-  const path = store.currentDocument?.path
+  const path = sidebarDocumentPath.value
   const request = ++fileTreeRequest
   fileListLoading.value = !!path && isRealDocumentPath(path) && filesystemFilesDirectory.value !== currentDirectory.value
   if (!path) { filesystemFiles.value = []; filesystemFilesDirectory.value = null; return }
@@ -6628,6 +6820,22 @@ function filePathKey(path: string) {
   const value = normalizedPath(path).replace(/\/$/, '')
   return /^(?:[a-z]:|\/\/)/i.test(value) ? value.toLowerCase() : value
 }
+function rememberPdfHistory(tab: Pick<PdfTab, 'path' | 'title' | 'source' | 'position'>) {
+  if (!advancedSettings.value.rememberRecent) return
+  const key = filePathKey(tab.path)
+  if (!key) return
+  const entry: PdfHistoryEntry = {
+    path: tab.path,
+    title: tab.title,
+    position: { page: Math.max(1, Math.floor(tab.position.page)), scale: tab.position.scale },
+    updatedAt: Date.now(),
+  }
+  pdfHistory.value = [entry, ...pdfHistory.value.filter(item => filePathKey(item.path) !== key)].slice(0, 30)
+}
+function removePdfHistory(path: string) {
+  const key = filePathKey(path)
+  pdfHistory.value = pdfHistory.value.filter(item => filePathKey(item.path) !== key)
+}
 function setFileSyncState(state: FileSyncState) { if (store.currentDocument) fileSyncState.value = state }
 function scheduleDocumentReload(path: string) {
   const key = filePathKey(path)
@@ -6717,16 +6925,20 @@ async function syncDocumentWatchers() {
     }
   }
 }
-function fileStatus(file: { documentId?: string }) {
+function fileStatus(file: FileTreeEntry) {
   if ('isDirectory' in file && file.isDirectory) return '文件夹'
+  if (isSidebarFileActive(file)) return '正在阅读'
   if (!file.documentId) return '点击打开'
-  if (store.currentDocumentId === file.documentId) return '正在阅读'
   if (showSecondDocument.value && comparisonDocumentId.value === file.documentId) return '正在对照'
   const document = lookupReaderDocument(file.documentId)
   const count = document?.regionCount ?? document?.regions.length
   return count ? `${count} 个阅读区域` : '点击打开'
 }
 type FileToOpen = { path: string; name: string; documentId?: string }
+
+function isSidebarFileActive(file: FileToOpen) {
+  return Boolean(sidebarDocumentPath.value) && filePathKey(file.path) === filePathKey(sidebarDocumentPath.value)
+}
 
 function sidebarFileLabel(file: FileTreeEntry) {
   if (!showSecondDocument.value || !isMarkdownEntry(file)) return `${file.documentId ? '打开' : '载入'} ${file.name}`
@@ -6736,6 +6948,7 @@ function sidebarFileLabel(file: FileTreeEntry) {
 }
 
 async function openSidebarFile(file: FileToOpen) {
+  if (isPdfFile(file.name)) { await openFileTreeEntry(file); return }
   const pane = comparisonPane.value
   if (!showSecondDocument.value || !pane) { await openFileTreeEntry(file); return }
   let id = file.documentId ?? store.documents.find(document => filePathKey(document.path) === filePathKey(file.path))?.id
@@ -6766,6 +6979,12 @@ async function openSidebarFile(file: FileToOpen) {
 
 async function openFileTreeEntry(file: FileToOpen) {
   if (fileBrowserMode.value === 'tree') filesystemTreeTarget.value = file.path
+  if (isPdfFile(file.name)) {
+    const openTab = pdfTabs.value.find(tab => filePathKey(tab.path) === filePathKey(file.path))
+    if (openTab) await chooseDocument(openTab.id)
+    else await openPdf(file.path)
+    return
+  }
   const documentId = file.documentId ?? store.documents.find((document) => filePathKey(document.path) === filePathKey(file.path))?.id
   if (documentId) { await chooseDocument(documentId); return }
   if (!/\.(md|markdown|qmd)$/i.test(file.name)) { notify('当前只支持打开 Markdown / Quarto 文件'); return }
@@ -6870,12 +7089,32 @@ async function deleteLocalEntry(file: FileTreeEntry, cleanupImages: boolean) {
   }
 }
 async function closeDocument(id: string) {
+  const pdf = pdfTabs.value.find(tab => tab.id === id)
+  if (pdf) {
+    const index = readerTabOrder.value.indexOf(id)
+    closedPdfTabs.set(id, pdf)
+    recentlyClosedTabs.value = [id, ...recentlyClosedTabs.value.filter(item => item !== id)].slice(0, 8)
+    pdfTabs.value = pdfTabs.value.filter(tab => tab !== pdf)
+    if (activePdfId.value === id) {
+      activePdfId.value = undefined
+      const next = readerTabOrder.value[Math.min(index, readerTabOrder.value.length - 1)]
+      if (next) await chooseDocument(next, 'read')
+      else view.value = 'library'
+    }
+    return
+  }
   const remainingEditorId = store.openDocuments.length === 2 && id === store.currentDocumentId ? comparisonDraft.value?.document.id : undefined
   if ((remainingEditorId || comparisonDraft.value?.document.id === id) && !(await closeComparisonEditor())) return
   if (editorOpen.value && editorDocumentId.value === id && !(await closeEditor())) return
   if (store.openDocumentIds.includes(id)) recentlyClosedTabs.value = [id, ...recentlyClosedTabs.value.filter((item) => item !== id)].slice(0, 8)
   await store.closeDocument(id)
-  if (!store.currentDocument) { view.value = 'library'; return }
+  if (activePdfId.value) return
+  if (!store.currentDocument) {
+    const next = readerTabOrder.value[0]
+    if (next) await chooseDocument(next)
+    else view.value = 'library'
+    return
+  }
   await nextTick()
   restoreScroll()
   if (remainingEditorId === store.currentDocumentId) await openEditor()
@@ -7871,16 +8110,16 @@ const readerMindmapBindings = {
 export type ReaderMindmapBindings = typeof readerMindmapBindings
 
 const readerToolbarBindings = {
-  addWebTab, advancedSettings, aiWebPreviews, applyReaderTheme, busyAction, changeReaderZoom,
+  activePdfId, activeReaderTabId, addWebTab, advancedSettings, aiWebPreviews, applyReaderTheme, busyAction, changeReaderZoom,
   chooseDocument, closeDocument, closeEditor, contextPanelOpen, copyDocumentHtml,
   copyDocumentPlain, currentDocumentFileName, currentHeading, defaultTokens, dualDocumentMode,
   editorOpen, editorPreviewDocument, editorPreviewResult, editorStatus, exitDualDocumentMode,
   exportDocument, exportPdfDocument, fullscreenActive, hasReaderDirectoryTrees, hasWebPreviews,
   isRealDocumentPath, jumpToCurrentHeading, leaveOutlinePanel, leftPanelTab, mindmapReturnPath,
-  onTabAuxClick, openAiWebModel, openDualEditor, openEditor, openFile, openSearch,
+  onTabAuxClick, openAiWebModel, openDualEditor, openEditor, openFile, openPdf, openSearch,
   openTabContextMenu, openWebTab, openWordCount, outlinePanelCollapsed, outlinePanelPreview,
   printDocument, readerAtBottom, readerAtTop, readerDisplayMode, readerScrollPercent,
-  readerSidebarAvailable, readerTabStatus, readerTreeExpansionRequest, readerViewTabs,
+  readerSidebarAvailable, readerTabs, readerTabStatus, readerTreeExpansionRequest, readerViewTabs,
   requestFullscreen, returnToMindmapNode, saveCurrentDocument, savingDocument,
   scheduleOutlinePanelPreview, scrollToBottom, scrollToTop, selectReaderView, showSecondDocument,
   store, tabLabel, tabListOpen, toggleCleanMode, toggleFocusMode, toggleOutlinePanel,
@@ -7919,10 +8158,10 @@ const readerFilesBindings = {
   currentDirectoryFiles, currentDirectoryLabel, deleteFile, fileBrowserMode, fileListLoading,
   fileOpenTarget, fileSort, fileStatus, fileTreeMixFolders, filesystemDragging, filesystemDropPath,
   filesystemTree, filesystemTreeScope, filesystemTreeTarget, finishFilesystemDrag,
-  isBatchDeletableFile, isDeletableFile, isFileSelected, openFileContextMenu,
+  isBatchDeletableFile, isDeletableFile, isFileSelected, isSidebarFileActive, openFileContextMenu,
   openFilesystemContextMenu, openFilesystemTreeNode, openSidebarFile, requestDeleteFiles,
   selectedFiles, showDocumentList, showDocumentTree, showSecondDocument, sidebarFileLabel,
-  sidebarFilter, sidebarGlob, startFilesystemDrag, store, toggleAllFileSelection,
+  sidebarFilter, sidebarGlob, startFilesystemDrag, toggleAllFileSelection,
   toggleFileSelection, toggleFilesystemNode, updateFilesystemDrag, fileTreePanel, fileListPanel,
 }
 export type ReaderFilesBindings = typeof readerFilesBindings
@@ -8051,8 +8290,8 @@ export type SettingsBindings = typeof settingsBindings
             </button>
           </div>
         </section>
-        <div class="page-toolbar reveal-2"><div class="library-toolbar-heading"><div><h2>最近阅读 <span>{{ filteredLibraryDocuments.length }}<i v-if="librarySearchTerm"> / {{ store.recentDocuments.length }}</i></span></h2></div><Input v-model="librarySearchQuery" class="library-search" allow-clear placeholder="搜索文档名称或路径…" :input-attrs="{ 'aria-label': '搜索最近阅读的文档名称或路径' }"><template #prefix><AppIcon name="search" :size="14" /></template></Input></div><div class="toolbar-actions">
-          <Button v-if="store.recentDocuments.length" class="ghost-button" type="secondary" :disabled="busyAction !== null" @click="clearRecentReading">清空最近阅读</Button>
+        <div class="page-toolbar reveal-2"><div class="library-toolbar-heading"><div><h2>最近阅读 <span>{{ filteredLibraryDocuments.length + filteredPdfHistory.length }}<i v-if="librarySearchTerm"> / {{ store.recentDocuments.length + pdfHistory.length }}</i></span></h2></div><Input v-model="librarySearchQuery" class="library-search" allow-clear placeholder="搜索最近阅读的文档或 PDF…" :input-attrs="{ 'aria-label': '搜索最近阅读的文档或 PDF' }"><template #prefix><AppIcon name="search" :size="14" /></template></Input></div><div class="toolbar-actions">
+          <Button v-if="store.recentDocuments.length || pdfHistory.length" class="ghost-button" type="secondary" :disabled="busyAction !== null" @click="clearRecentReading">清空最近阅读</Button>
           <AppDropdown panel-class="library-more-popover">
             <Button class="ghost-button" type="secondary"><template #icon><AppIcon name="copy" :size="14" /></template>更多导入</Button>
             <template #menu>
@@ -8074,13 +8313,14 @@ export type SettingsBindings = typeof settingsBindings
             </template>
           </AppDropdown>
           <Button class="ghost-button" type="secondary" :loading="busyAction === 'folder'" :disabled="busyAction !== null" @click="openFolder"><template #icon><AppIcon name="folder" :size="14" /></template>打开文件夹</Button>
+          <Button class="ghost-button" type="secondary" :loading="busyAction === 'pdf'" :disabled="busyAction !== null" @click="() => openPdf()"><template #icon><AppIcon name="reader" :size="14" /></template>打开 PDF</Button>
           <Button class="ghost-button" type="secondary" :loading="busyAction === 'paste'" :disabled="busyAction !== null" @click="() => pasteFromClipboard()"><template #icon><AppIcon name="copy" :size="14" /></template>粘贴并格式化</Button>
           <Button class="primary-button" type="primary" title="也可将 Markdown 文件拖到窗口" :loading="busyAction === 'file'" :disabled="busyAction !== null" @click="openFile"><template #icon><AppIcon name="plus" :size="14" /></template>导入 Markdown</Button>
         </div></div>
-        <EmptyState v-if="librarySearchTerm && !filteredLibraryDocuments.length" class="library-recent-groups library-empty reveal-3"
-          icon="search" :icon-size="20" title="没有找到匹配的文档" description="试试其他文档名称或文件夹名称" />
-        <EmptyState v-else-if="!store.recentDocuments.length" class="library-recent-groups library-empty reveal-3"
-          icon="folder" :icon-size="20" title="暂无最近阅读" description="可以将 Markdown 文件拖到窗口导入" />
+        <EmptyState v-if="librarySearchTerm && !filteredLibraryDocuments.length && !filteredPdfHistory.length" class="library-recent-groups library-empty reveal-3"
+          icon="search" :icon-size="20" title="没有找到匹配的文档或 PDF" description="试试其他名称或文件夹名称" />
+        <EmptyState v-else-if="!store.recentDocuments.length && !pdfHistory.length" class="library-recent-groups library-empty reveal-3"
+          icon="folder" :icon-size="20" title="暂无最近阅读" description="可以将 Markdown 或 PDF 文件拖到窗口打开" />
         <div v-if="libraryDocumentGroups.length" class="library-recent-groups reveal-3">
           <div v-for="group in libraryDocumentGroups" :key="group.key" class="library-recent-folder">
             <button class="library-recent-summary" type="button" :title="group.path" :aria-expanded="group.open" @click="toggleLibraryFolder(group.key, group.open)">
@@ -8111,6 +8351,23 @@ export type SettingsBindings = typeof settingsBindings
                 {{ expandedLibraryLists.has(group.key) ? '收起其余文档' : `查看其余 ${group.documents.length - libraryFolderPreviewCount} 篇` }}
               </button>
             </template>
+          </div>
+        </div>
+        <div v-if="filteredPdfHistory.length" class="library-recent-groups library-pdf-history reveal-3">
+          <div class="library-recent-folder">
+            <div class="library-recent-summary" role="heading" aria-level="3">
+              <AppIcon class="library-folder-icon" name="reader" :size="17" />
+              <span class="library-folder-label"><strong>PDF 阅读历史</strong><small>{{ filteredPdfHistory.length }} 个文件</small></span>
+            </div>
+            <ul class="library-recent-documents">
+              <li v-for="entry in filteredPdfHistory" :key="filePathKey(entry.path)" class="library-recent-document">
+                <button class="library-recent-open" type="button" :title="entry.path" :aria-label="`打开 PDF ${entry.title}`" @click="openPdf(entry.path)">
+                  <span class="library-recent-title"><span class="pdf-history-badge">PDF</span> {{ entry.title }}</span>
+                  <small class="recent-meta"><span>第 {{ entry.position.page }} 页</span><span v-if="entry.updatedAt">{{ readingTimeLabel(entry.updatedAt, libraryNow) }}</span></small>
+                </button>
+                <button class="card-action" type="button" :aria-label="`从 PDF 阅读历史移除 ${entry.title}`" title="从 PDF 阅读历史移除" @click="removePdfHistory(entry.path)"><AppIcon name="close" :size="13" /></button>
+              </li>
+            </ul>
           </div>
         </div>
         <div class="library-note reveal-4"><span class="note-line" /> <span>当前工作区完全离线运行 · 阅读位置会自动保存</span></div>
@@ -8164,13 +8421,13 @@ export type SettingsBindings = typeof settingsBindings
         </template>
         <Teleport to="body">
           <div v-if="tabContextMenu" class="tab-context-menu" :style="{ top: `${tabContextMenu.y}px`, left: `${tabContextMenu.x}px` }" @click.stop>
-            <div class="tab-context-title">{{ tabLabel(store.documents.find((document) => document.id === tabContextMenu?.documentId) ?? { title: '文档', path: '' }) }}</div>
+            <div class="tab-context-title">{{ tabLabel(readerTabs.find(document => document.id === tabContextMenu?.documentId) ?? { title: '文档', path: '' }) }}</div>
             <AppActionMenu
               :key="tabContextMenu.documentId"
               label="标签页操作"
               :actions="[
                 { key: 'close', label: '关闭标签' },
-                { key: 'close-others', label: '关闭其他标签', disabled: store.openDocuments.length < 2 },
+                { key: 'close-others', label: '关闭其他标签', disabled: readerTabs.length < 2 },
                 { key: 'close-right', label: '关闭右侧标签', disabled: !hasTabsToRight(tabContextMenu.documentId) },
                 { key: 'reopen', label: '重新打开上一个标签', disabled: !recentlyClosedTabs.length },
               ]"
@@ -8196,8 +8453,8 @@ export type SettingsBindings = typeof settingsBindings
                 <button v-if="fileContextAncestors.length > 1" type="button" role="menuitem" class="file-context-ancestor-picker" @click="toggleFileContextAncestors(true)"><AppIcon name="folder" :size="13" /><span>选择上级目录…</span><AppIcon name="chevron-right" :size="13" /></button>
               </template>
               <template v-else>
-                <button type="button" role="menuitem" :disabled="!isMarkdownEntry(fileContextMenu.file)" :title="isMarkdownEntry(fileContextMenu.file) ? undefined : '当前只支持打开 Markdown 文件'" @click="openFileContextEntry"><AppIcon name="reader" :size="13" />{{ showSecondDocument ? '在主栏打开' : '打开文件' }}</button>
-                <button type="button" role="menuitem" :disabled="!isMarkdownEntry(fileContextMenu.file)" :title="isMarkdownEntry(fileContextMenu.file) ? undefined : '当前只支持打开 Markdown 文件'" @click="openFileContextNewTab"><AppIcon name="external" :size="13" />{{ fileContextMenu.file.documentId && store.openDocumentIds.includes(fileContextMenu.file.documentId) ? '转到已打开标签' : '在新标签中打开' }}</button>
+                <button type="button" role="menuitem" :disabled="!isMarkdownEntry(fileContextMenu.file) && !isPdfFile(fileContextMenu.file.name)" @click="openFileContextEntry"><AppIcon name="reader" :size="13" />{{ isPdfFile(fileContextMenu.file.name) ? '打开 PDF' : showSecondDocument ? '在主栏打开' : '打开文件' }}</button>
+                <button v-if="!isPdfFile(fileContextMenu.file.name)" type="button" role="menuitem" :disabled="!isMarkdownEntry(fileContextMenu.file)" @click="openFileContextNewTab"><AppIcon name="external" :size="13" />{{ fileContextMenu.file.documentId && store.openDocumentIds.includes(fileContextMenu.file.documentId) ? '转到已打开标签' : '在新标签中打开' }}</button>
                 <button v-if="fileContextMenu.file.documentId && isMarkdownEntry(fileContextMenu.file)" type="button" role="menuitem" @click="reloadFileContextEntry"><AppIcon name="sync" :size="13" />重新载入</button>
               </template>
               <div class="file-context-divider" />
@@ -8263,7 +8520,7 @@ export type SettingsBindings = typeof settingsBindings
             <Button type="primary" status="danger" :disabled="busyAction !== null" @click="confirmDeleteFile">{{ deleteConfirmation?.system ? '永久删除' : '确认移除' }}</Button>
           </template>
         </AppModal>
-        <div class="reader-layout" :class="{ 'focus-layout': store.mode === 'focus', 'clean-layout': store.mode === 'clean', 'split-layout': readerDisplayMode === 'split', 'html-layout': readerDisplayMode === 'html', 'context-open': readerContextVisible, 'outline-panel-collapsed': outlinePanelCollapsed, 'is-resizing-outline': outlinePanelResizing }" :style="{ '--outline-panel-width': `${outlinePanelWidth}px`, gridTemplateColumns: readerWebPreviewColumns }">
+        <div class="reader-layout" :class="{ 'focus-layout': store.mode === 'focus', 'clean-layout': store.mode === 'clean', 'split-layout': !activePdf && readerDisplayMode === 'split', 'html-layout': !activePdf && readerDisplayMode === 'html', 'context-open': readerContextVisible, 'outline-panel-collapsed': outlinePanelCollapsed, 'is-resizing-outline': outlinePanelResizing }" :style="{ '--outline-panel-width': `${outlinePanelWidth}px`, gridTemplateColumns: readerWebPreviewColumns }">
           <aside v-if="readerSidebarAvailable" id="reader-sidebar" ref="outlinePanel" class="outline-panel"
             :class="{ 'is-collapsed': outlinePanelCollapsed, 'is-previewing': outlinePanelPreview }"
             :style="outlinePanelPreview ? {
@@ -8288,6 +8545,13 @@ export type SettingsBindings = typeof settingsBindings
               </button>
             </div>
             <ReaderFiles v-if="leftPanelTab === 'files'" :bindings="readerFilesBindings" />
+            <template v-else-if="activePdf">
+              <p v-if="pdfOutline?.generated && activePdfHeadings?.length" class="pdf-outline-source">自动识别的章节</p>
+              <Outline v-if="activePdfHeadings?.length" :key="activePdf.id" :headings="activePdfHeadings"
+                v-model:query="pdfOutlineQuery" v-model:collapsed-ids="pdfCollapsedOutlineIds"
+                label="PDF 大纲" :can-jump="heading => Boolean(heading.regionId)" @jump="heading => pdfReader?.jumpToBookmark(heading.regionId)" />
+              <p v-else class="outline-empty" role="status">{{ pdfOcrProgress ? `正在 OCR 识别第 ${pdfOcrProgress.completed} / ${pdfOcrProgress.total} 页…` : detectingPdfOutline ? '正在识别 PDF 章节…' : activePdfHeadings === undefined ? '正在读取 PDF 大纲…' : activePdfHeadings === null ? '无法读取 PDF 大纲' : '未识别到章节标题，可用页码跳转。' }}</p>
+            </template>
             <Outline v-else :key="store.currentDocument?.id" :headings="store.currentDocument?.headings ?? []" :active-heading-id="store.activeHeadingId"
               v-model:query="outlineQuery" v-model:collapsed-ids="collapsedOutlineHeadingIds"
               label="当前文档大纲" @jump="heading => scrollToHeading(heading.regionId, true)" />
@@ -8329,20 +8593,23 @@ export type SettingsBindings = typeof settingsBindings
           <div class="reader-document-panes" :class="{ 'has-second-document': showSecondDocument, 'is-primary-on-right': activeDocumentOnRight }"
             :style="showSecondDocument ? { '--document-pane-left-ratio': leftDocumentWidth / 100 } : undefined">
           <div v-if="tabListOpen" id="reader-tab-list" class="tab-list-popover" role="menu" @click.stop>
-            <div class="tab-list-heading"><span>已打开文档</span><small>{{ store.openDocuments.length }}</small></div>
-            <Input v-if="store.openDocuments.length > 3" v-model="tabSearchQuery" class="tab-list-search" allow-clear placeholder="搜索已打开标签…" :input-attrs="{ 'aria-label': '搜索已打开标签' }"><template #prefix><AppIcon name="search" :size="13" /></template></Input>
+            <div class="tab-list-heading"><span>已打开文档</span><small>{{ readerTabs.length }}</small></div>
+            <Input v-if="readerTabs.length > 3" v-model="tabSearchQuery" class="tab-list-search" allow-clear placeholder="搜索已打开标签…" :input-attrs="{ 'aria-label': '搜索已打开标签' }"><template #prefix><AppIcon name="search" :size="13" /></template></Input>
             <div v-for="group in groupedOpenDocuments" :key="group.recent ? 0 : group.directory" class="tab-list-group" role="group" :aria-label="group.directory">
               <div class="tab-list-group-heading" :title="group.directory"><AppIcon :name="group.recent ? 'history' : 'folder'" :size="13" /><span class="tab-list-group-copy"><strong>{{ group.recent ? group.directory : folderNameOf(group.directory) }}</strong><small v-if="!group.recent && group.directory !== '当前工作区'">{{ group.directory }}</small></span><small class="tab-list-group-count">{{ group.documents.length }}</small></div>
-              <button v-for="document in group.documents" :key="document.id" class="tab-list-item" :class="{ active: store.currentDocumentId === document.id }" type="button" role="menuitem" @click="chooseDocument(document.id); closeTabMenus()">
+              <button v-for="document in group.documents" :key="document.id" class="tab-list-item" :class="{ active: activeReaderTabId === document.id }" type="button" role="menuitem" @click="chooseDocument(document.id); closeTabMenus()">
                 <AppIcon name="reader" :size="14" />
                 <span class="tab-list-copy"><strong :title="document.path">{{ fileNameOf(document.path) }}</strong><small :title="document.title">{{ displayTitle(document.title) }}</small></span>
-                <AppIcon v-if="store.currentDocumentId === document.id" name="check" :size="13" />
+                <AppIcon v-if="activeReaderTabId === document.id" name="check" :size="13" />
               </button>
             </div>
             <div v-if="!filteredOpenDocuments.length" class="tab-list-empty">没有匹配的标签</div>
             <button class="tab-reopen-button" type="button" role="menuitem" :disabled="!recentlyClosedTabs.length" @click="reopenLastClosedTab"><AppIcon name="history" :size="13" />重新打开上一个标签</button>
           </div>
-          <div class="reader-column" :class="{ 'is-file-open-target': showSecondDocument && fileOpenTarget === 'primary' }"
+          <component :is="PdfReader" v-if="activePdf && PdfReader" :key="activePdf.id" ref="pdfReader"
+            :tab-id="activePdf.id" :source="activePdf.source" :name="activePdf.title" :position="activePdf.position" :generated-outline="activePdf.generatedOutline"
+            @position="rememberPdfPosition" @outline="showPdfOutline" @detecting-outline="id => { if (id === activePdfId) detectingPdfOutline = true }" @ocr-progress="showPdfOcrProgress" />
+          <div v-else class="reader-column" :class="{ 'is-file-open-target': showSecondDocument && fileOpenTarget === 'primary' }"
             @pointerdown="showSecondDocument && (fileOpenTarget = 'primary')">
             <div id="reader-mindmap-toolbar"></div>
             <InkBox v-if="showPens" v-show="!marginNote" :dark="store.activeTheme.manifest.mode === 'dark'" :open="boxOpen" :active="activePen?.kind"
@@ -8775,13 +9042,14 @@ export type SettingsBindings = typeof settingsBindings
         <div class="startup-progress" aria-hidden="true"><i></i></div>
       </div>
     </div>
-    <div v-if="draggingFiles" class="drop-overlay" :class="{ 'is-media-drop': draggingMedia }" aria-live="polite"><span><AppIcon name="plus" :size="26" /></span><strong>{{ draggingMedia ? '释放以插入图片' : '释放以导入 Markdown' }}</strong><small>{{ draggingMedia ? '图片插入落点所在块之后' : '支持 .md / .markdown 文件' }}</small></div>
+    <div v-if="draggingFiles" class="drop-overlay" :class="{ 'is-media-drop': draggingMedia }" aria-live="polite"><span><AppIcon name="plus" :size="26" /></span><strong>{{ draggingMedia ? '释放以插入图片' : '释放以打开文档' }}</strong><small>{{ draggingMedia ? '图片插入落点所在块之后' : '支持 Markdown、Quarto 和 PDF 文件' }}</small></div>
     <div v-if="toast" class="toast" role="status" aria-live="polite">{{ toast }}</div>
   </div>
   </ConfigProvider>
 </template>
 
 <style scoped>
+.pdf-outline-source { margin: 8px 0 10px; color: var(--muted); font: 12px var(--ui-font); }
 .reader-html-preview-skeleton { width: min(100%, var(--reader-width, 760px)); margin-inline: auto; padding: 32px clamp(16px, 5vw, 48px); }
 .editor-loading-skeleton { padding: 20px clamp(16px, 5vw, 48px); }
 .ai-web-switcher { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 5px 8px; border-bottom: 1px solid var(--border); background: var(--surface); font: 12px var(--ui-font); }

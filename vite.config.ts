@@ -3,13 +3,44 @@ import { fileURLToPath } from 'node:url'
 import { normalizePath } from 'vite'
 import { defineConfig } from 'vitest/config'
 import vue from '@vitejs/plugin-vue'
+import { viteStaticCopy } from 'vite-plugin-static-copy'
 import { protocolId, vendorChunks } from './scripts/vendorChunks'
 
 const sourceRoot = normalizePath(fileURLToPath(new URL('./src/', import.meta.url)))
 const appEntry = sourceRoot + 'App.vue'
 
 export default defineConfig({
-  plugins: [vue(), vendorChunks()],
+  plugins: [
+    vue(),
+    vendorChunks(),
+    viteStaticCopy({
+      targets: [
+        ...['cmaps', 'standard_fonts', 'wasm', 'iccs', 'web/images', 'LICENSE'].map(name => ({
+          src: `node_modules/pdfjs-dist/${name}`,
+          dest: 'pdfjs',
+        })),
+        {
+          src: 'node_modules/tesseract.js/dist/worker.min.js',
+          dest: 'pdfjs/ocr',
+        },
+        {
+          src: 'node_modules/@tesseract.js-data/chi_sim/4.0.0_best_int/chi_sim.traineddata.gz',
+          dest: 'pdfjs/ocr',
+        },
+        ...[
+          'tesseract-core.wasm.js',
+          'tesseract-core-simd.wasm.js',
+          'tesseract-core-lstm.wasm.js',
+          'tesseract-core-simd-lstm.wasm.js',
+          'tesseract-core-relaxedsimd.wasm.js',
+          'tesseract-core-relaxedsimd-lstm.wasm.js',
+        ].map(name => ({
+          src: `node_modules/tesseract.js-core/${name}`,
+          dest: 'pdfjs/ocr/core',
+        })),
+      ],
+    }),
+  ],
   build: {
     rollupOptions: {
       output: {
@@ -30,6 +61,7 @@ export default defineConfig({
           }
           const pkg = id.split('/node_modules/').pop()
           if (!pkg || pkg === id) return
+          if (pkg === 'pdfjs-dist/legacy/build/pdf.mjs') return 'pdf-engine'
           if (pkg === '@mathjax/mathjax-newcm-font/mjs/svg/normal.js') return 'math-glyphs'
           // Only leaf tables are independent. Font constructors refer back to the SVG renderer.
           if (pkg.startsWith('@mathjax/mathjax-newcm-font/mjs/svg/') && !getModuleInfo(id)?.importedIds.length) return 'math-symbols'

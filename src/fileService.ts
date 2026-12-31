@@ -214,6 +214,30 @@ export function createBrowserAssetMap(files: File[]): Record<string, string> {
   return assets
 }
 
+export interface LocalPdf {
+  name: string
+  bytes: Uint8Array
+}
+
+export const isPdfFile = (name: string) => /\.pdf$/i.test(name)
+
+export async function readLocalPdf(file: string | File): Promise<LocalPdf> {
+  if (typeof file !== 'string') return { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) }
+  return { name: file.split(/[\\/]/).pop() ?? file, bytes: await readFile(file) }
+}
+
+export async function pickPdfFile(): Promise<string | File | null> {
+  if (isTauri()) return open({ multiple: false, filters: [{ name: 'PDF', extensions: ['pdf'] }] })
+  return new Promise(resolve => {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = '.pdf,application/pdf'
+    input.onchange = () => resolve(input.files?.[0] ?? null)
+    input.oncancel = () => resolve(null)
+    input.click()
+  })
+}
+
 export async function openMarkdownFile(): Promise<OpenedFile[]> {
   if (isTauri()) {
     const paths = await invoke<string[]>('pick_markdown_files').catch((error: unknown) => {

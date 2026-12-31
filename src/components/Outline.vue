@@ -14,6 +14,7 @@ const props = defineProps<{
   cursor?: number
   documentId?: string
   open?: boolean
+  canJump?: (heading: HeadingItem) => boolean
 }>()
 const emit = defineEmits<{ jump: [heading: HeadingItem] }>()
 const outlineQuery = defineModel<string>('query', { default: '' })
@@ -184,7 +185,10 @@ function searchKey(event: KeyboardEvent) {
   if (event.isComposing || !query.value) return
   const count = matches.value.length
   if (event.key === 'Escape') outlineQuery.value = ''
-  else if (count && event.key === 'Enter') emit('jump', matches.value[Math.max(0, selected.value)].heading)
+  else if (count && event.key === 'Enter') {
+    const heading = matches.value[Math.max(0, selected.value)].heading
+    if (props.canJump?.(heading) !== false) emit('jump', heading)
+  }
   else if (count && ['ArrowUp', 'ArrowDown'].includes(event.key)) {
     const down = event.key === 'ArrowDown'
     selected.value = selected.value < 0 ? (down ? 0 : count - 1) : (selected.value + (down ? 1 : -1) + count) % count
@@ -224,6 +228,7 @@ function searchKey(event: KeyboardEvent) {
         <span v-else class="outline-toggle-spacer" aria-hidden="true" />
         <button class="outline-heading-button" :data-outline-id="row.heading.id" type="button" :aria-label="row.heading.text"
           :class="{ active: activeHeadingId === row.heading.id, 'is-chapter': row.number !== undefined, 'active-chapter': activeOutlineChapterId === row.heading.id }"
+          :disabled="canJump?.(row.heading) === false"
           :aria-current="activeHeadingId === row.heading.id ? 'location' : undefined" @click="emit('jump', row.heading)">
           <span v-if="row.number" class="outline-number" :data-number="row.number" aria-hidden="true" />
           <span v-for="(part, i) in row.time ? [row.title, row.time] : [row.title]" :key="i" :class="i ? 'outline-time' : 'outline-heading-label'">

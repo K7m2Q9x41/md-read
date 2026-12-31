@@ -38,27 +38,28 @@ export default defineComponent({
         </button>
         <div class="reader-tab-tools" role="group" aria-label="文档标签操作">
           <IconButton class="reader-new-tab" icon="plus" size="sm" label="打开新文档" :disabled="busyAction !== null" @click="openFile" />
+          <IconButton icon="file" size="sm" label="打开 PDF" :disabled="busyAction !== null" @click="() => openPdf()" />
           <div class="reader-tab-list-wrap">
-            <IconButton class="reader-tab-list-trigger" icon="unordered-list" size="sm" :label="`查看全部标签（${store.openDocuments.length}）`"
+            <IconButton class="reader-tab-list-trigger" icon="unordered-list" size="sm" :label="`查看全部标签（${readerTabs.length}）`"
               :aria-expanded="tabListOpen" :aria-controls="tabListOpen ? 'reader-tab-list' : undefined" @click.stop="toggleTabList" />
           </div>
         </div>
         <div ref="readerTabScroll" class="reader-tab-scroll" role="tablist" aria-label="已打开文档">
-          <LiquidTab :selected="store.currentDocumentId" />
-          <div v-for="document in store.openDocuments" :key="document.id" class="reader-tab" :class="{ active: store.currentDocumentId === document.id }" role="tab" :aria-selected="store.currentDocumentId === document.id" :aria-label="`打开 ${tabLabel(document)}`" :title="`${tabLabel(document)}\n${document.path}`" tabindex="0" @click="chooseDocument(document.id)" @contextmenu.prevent="openTabContextMenu($event, document.id)" @keydown.shift.f10.prevent.stop="openTabContextMenu($event, document.id)" @auxclick="onTabAuxClick($event, document.id)" @keydown.enter="chooseDocument(document.id)" @keydown.space.prevent="chooseDocument(document.id)">
-            <span><AppIcon name="reader" :size="15" /></span>
+          <LiquidTab :selected="activeReaderTabId" />
+          <div v-for="document in readerTabs" :key="document.id" class="reader-tab" :class="{ active: activeReaderTabId === document.id }" role="tab" :aria-selected="activeReaderTabId === document.id" :aria-label="`打开 ${tabLabel(document)}`" :title="`${tabLabel(document)}\n${document.path}`" tabindex="0" @click="chooseDocument(document.id)" @contextmenu.prevent="openTabContextMenu($event, document.id)" @keydown.shift.f10.prevent.stop="openTabContextMenu($event, document.id)" @auxclick="onTabAuxClick($event, document.id)" @keydown.enter="chooseDocument(document.id)" @keydown.space.prevent="chooseDocument(document.id)">
+            <span><AppIcon :name="'position' in document ? 'file' : 'reader'" :size="15" /></span>
             <strong>{{ tabLabel(document) }}</strong>
             <button class="reader-tab-close" type="button" :aria-label="`关闭 ${tabLabel(document)}`" @click.stop="closeDocument(document.id)" @keydown.enter.stop @keydown.space.stop>
               <AppIcon name="close" :size="12" />
             </button>
           </div>
         </div>
-        <div class="reader-tab-actions">
+        <div v-if="!activePdfId" class="reader-tab-actions">
           <button class="dual-document-toggle" type="button" :aria-pressed="dualDocumentMode" :disabled="store.openDocuments.length < 2" :title="store.openDocuments.length < 2 ? '先打开两篇 Markdown 文档' : dualDocumentMode ? '返回单文档' : '并排打开两篇 Markdown 文档'" @click="dualDocumentMode ? exitDualDocumentMode() : (dualDocumentMode = true)">
             <span class="dual-document-mark" aria-hidden="true" />双文档
           </button>
         </div>
-        <div class="reader-tab-status" :data-tone="readerTabStatus.tone">
+        <div v-if="!activePdfId" class="reader-tab-status" :data-tone="readerTabStatus.tone">
           <small v-if="store.currentDocument" class="reader-tab-word-count" title="Markdown 源码字数，不含空白字符">{{ characterCount.toLocaleString('zh-CN') }} 字</small>
           <span role="status">
             <AppIcon :name="readerTabStatus.icon" :size="14" />
@@ -68,7 +69,7 @@ export default defineComponent({
       </div>
     </template>
     <template #toolbar>
-      <div v-if="!editorOpen" class="reader-meta reader-meta-topbar">
+      <div v-if="!editorOpen && !activePdfId" class="reader-meta reader-meta-topbar">
         <div class="reader-meta-document">
           <span class="section-kicker reader-path" :title="store.currentDocument?.path"><AppIcon name="file" :size="13" /><span class="reader-path-value">{{ currentDocumentFileName }}</span></span>
           <span class="reader-stat">{{ editorOpen && editorPreviewResult.failed ? '正文解析失败' : `${(editorOpen ? editorPreviewDocument : store.currentDocument)?.wordCount ?? 0} 字 · 约 ${(editorOpen ? editorPreviewDocument : store.currentDocument)?.estimatedReadMinutes ?? 0} 分钟` }}</span>

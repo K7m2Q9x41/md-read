@@ -1,6 +1,6 @@
 import type { WorkspaceFile } from './fileService'
 
-type CachedFile = { path: string; name: string; documentId: string }
+type CachedFile = { path: string; name: string; documentId?: string }
 const pathKey = (path: string) => path.replace(/\\/g, '/').toLowerCase()
 
 export function directoryFiles(cached: CachedFile[], disk: WorkspaceFile[] | null): Array<WorkspaceFile & { documentId?: string }> {
