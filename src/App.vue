@@ -8640,10 +8640,8 @@ export type SettingsBindings = typeof settingsBindings
             :style="showSecondDocument ? { '--document-pane-left-ratio': leftDocumentWidth / 100 } : undefined">
           <div v-if="tabListOpen" id="reader-tab-list" class="tab-list-popover" role="menu" @click.stop>
             <div class="tab-list-heading"><span>已打开文档</span><small>{{ readerTabs.length }}</small></div>
-            <div class="tab-list-type-tabs" role="tablist" aria-label="文档类型">
-              <button type="button" role="tab" :aria-selected="tabListType === 'markdown'" :class="{ active: tabListType === 'markdown' }" @click="selectTabListType('markdown')">Markdown</button>
-              <button type="button" role="tab" :aria-selected="tabListType === 'pdf'" :class="{ active: tabListType === 'pdf' }" @click="selectTabListType('pdf')">PDF</button>
-            </div>
+            <SlidingTabs class="tab-list-type-tabs" compact label="文档类型" :selected="tabListType" @select="selectTabListType"
+              :items="[{ value: 'markdown', label: 'Markdown' }, { value: 'pdf', label: 'PDF' }] as const" />
             <Input v-if="(tabListType === 'markdown' ? readerTabs.length : recentPdfDocuments.length) > 3" v-model="tabSearchQuery" class="tab-list-search" allow-clear :placeholder="tabListType === 'pdf' ? '搜索 PDF 最近阅读…' : '搜索 Markdown 最近访问…'" :input-attrs="{ 'aria-label': tabListType === 'pdf' ? '搜索 PDF 最近阅读' : '搜索 Markdown 最近访问' }"><template #prefix><AppIcon name="search" :size="13" /></template></Input>
             <div v-for="group in groupedOpenDocuments" :key="group.recent ? 0 : group.directory" class="tab-list-group" role="group" :aria-label="group.directory">
               <div class="tab-list-group-heading" :title="group.directory"><AppIcon :name="group.recent ? 'history' : 'folder'" :size="13" /><span class="tab-list-group-copy"><strong>{{ group.recent ? group.directory : folderNameOf(group.directory) }}</strong><small v-if="!group.recent && group.directory !== '当前工作区'">{{ group.directory }}</small></span><small class="tab-list-group-count">{{ group.documents.length }}</small></div>
