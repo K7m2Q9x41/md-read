@@ -110,18 +110,26 @@ export function detectPdfHeadings(pages: readonly PdfTextPage[]): HeadingItem[] 
       const distinctFont = line.font !== body.font && line.size >= body.size * .98
       const isolatedLabel = distinctFont && text.length <= 48 && above >= body.size * 1.8 && below >= body.size * 1.4 && !nearEdge(line, page)
       if (!number?.explicit && !(larger && (separated || index === 0)) && !isolatedLabel && !(number && (larger || separated || distinctFont))) return []
-      return [{ page: page.number, text: line.text, depth: number?.depth, ratio: line.size / body.size }]
+      return {
+        page: page.number,
+        offset: line.y - page.bottom,
+        text: line.text,
+        depth: number?.depth,
+        ratio: line.size / body.size,
+      }
     })
   })
   const levels: number[] = []
   for (const { ratio } of candidates.filter(item => item.depth === undefined).sort((a, b) => b.ratio - a.ratio)) {
     if (!levels.some(level => Math.abs(level - ratio) < .14)) levels.push(ratio)
   }
-  return candidates.map(({ page, text, depth, ratio }, index) => ({
+  return candidates.map(({ page, offset, text, depth, ratio }, index) => ({
     id: `auto-heading-${index}`,
     text,
     depth: Math.min(6, depth ?? (levels.findIndex(level => Math.abs(level - ratio) < .14) + 1)),
-    regionId: `pdf-page-${page}`,
+    // Keep the page and the baseline position so headings on the same PDF page
+    // can still jump to their individual locations.
+    regionId: `pdf-page-${page}-${Math.round(offset * 100)}`,
     sourceLineStart: 0,
   }))
 }

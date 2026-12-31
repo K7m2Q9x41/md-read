@@ -28,7 +28,7 @@ const container = ref<HTMLDivElement>()
 const searchInput = ref<HTMLInputElement>()
 const page = ref(1)
 const pageCount = ref(0)
-const zoom = ref(100)
+const zoom = ref(180)
 const ready = ref(false)
 const error = ref('')
 const pageError = ref('')
@@ -44,6 +44,7 @@ linkService.externalLinkEnabled = false
 const findController = new PDFFindController({ eventBus, linkService })
 let viewer: PDFViewer | undefined
 let task: ReturnType<typeof getDocument> | undefined
+let pdfDocument: PDFDocumentProxy | undefined
 let submitPassword: ((value: string) => void) | undefined
 
 function goToPage(event: Event) {
@@ -92,15 +93,57 @@ function outlineHeadings(nodes: PdfOutlineNode[] | null) {
   return headings
 }
 
-function jumpToBookmark(id: string) {
-  if (id.startsWith('pdf-page-')) {
-    linkService.goToPage(Number(id.slice('pdf-page-'.length)))
+async function resolveDestinationPage(destination: NonNullable<PdfOutlineNode['dest']>) {
+  if (!pdfDocument) return undefined
+  let explicit: unknown[] | null | undefined
+  try {
+    explicit = typeof destination === 'string' ? await pdfDocument.getDestination(destination) : destination
+  } catch (failure) {
+    if (!lifetime.signal.aborted) console.warn('PDF named destination:', failure)
+    return undefined
+  }
+  if (!Array.isArray(explicit) || !explicit.length) return undefined
+  const reference = explicit[0]
+  if (Number.isInteger(reference)) {
+    const pageNumber = Number(reference) + 1
+    return pageNumber >= 1 && pageNumber <= pdfDocument.numPages ? { explicit, pageNumber } : undefined
+  }
+  if (!reference || typeof reference !== 'object' || !('num' in reference) || !('gen' in reference)) return undefined
+  try {
+    const pageNumber = await pdfDocument.getPageIndex(reference as { num: number; gen: number }) + 1
+    return pageNumber >= 1 && pageNumber <= pdfDocument.numPages ? { explicit, pageNumber } : undefined
+  } catch (failure) {
+    if (!lifetime.signal.aborted) console.warn('PDF page reference:', failure)
+    return undefined
+  }
+}
+
+async function jumpToBookmark(id: string) {
+  const generatedPage = /^pdf-page-(\d+)(?:-(\d+))?$/.exec(id)
+  if (generatedPage) {
+    const pageNumber = Number(generatedPage[1])
+    const offset = generatedPage[2] === undefined ? undefined : Number(generatedPage[2]) / 100
+    if (!offset || !pdfDocument) {
+      linkService.goToPage(pageNumber)
+      return
+    }
+    const pdfPage = await pdfDocument.getPage(pageNumber)
+    const [, bottom, , top] = pdfPage.view
+    const y = Math.min(top, Math.max(bottom, bottom + offset))
+    await linkService.goToDestination([pageNumber - 1, { name: 'XYZ' }, null, y, null])
     return
   }
   const destination = outlineDestinations.get(id)
-  if (destination !== undefined) void linkService.goToDestination(destination).catch(failure => {
-    if (!lifetime.signal.aborted) console.warn('PDF bookmark:', failure)
-  })
+  if (destination === undefined) return
+  const target = await resolveDestinationPage(destination)
+  if (!target) {
+    if (!lifetime.signal.aborted) console.warn('PDF bookmark has no valid page:', destination)
+    return
+  }
+  await linkService.goToDestination(target.explicit)
+  // PDF.js may reject a malformed zoom/position tuple after resolving the page.
+  // The page fallback keeps the outline useful even when only the page reference is valid.
+  if (viewer && viewer.currentPageNumber !== target.pageNumber) viewer.currentPageNumber = target.pageNumber
 }
 
 async function readTextPages(pdf: PDFDocumentProxy, signal: AbortSignal) {
@@ -205,6 +248,8 @@ onMounted(async () => {
       annotationEditorMode: AnnotationEditorType.DISABLE,
       enableAutoLinking: false,
       enablePermissions: true,
+      enableHWA: true,
+      maxCanvasPixels: 2 ** 26,
       imageResourcesPath: assets + 'images/',
     }
     viewer = new PDFViewer(viewerOptions)
@@ -250,6 +295,7 @@ onMounted(async () => {
     }
     const pdf = await task.promise
     if (signal.aborted) return
+    pdfDocument = pdf
     pageCount.value = pdf.numPages
     linkService.setDocument(pdf)
     viewer.setDocument(pdf)
@@ -300,6 +346,7 @@ onBeforeUnmount(() => {
   resettable?.setDocument(null)
   linkService.setDocument(null)
   lifetime.abort()
+  pdfDocument = undefined
   void task?.destroy().catch(failure => console.warn('PDF reader cleanup:', failure))
 })
 </script>

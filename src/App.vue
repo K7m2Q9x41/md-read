@@ -349,6 +349,7 @@ type PdfHistoryEntry = {
   path: string
   title: string
   position: { page: number; scale: string }
+  scaleExplicit?: boolean
   updatedAt: number
 }
 function readPdfHistory(): PdfHistoryEntry[] {
@@ -365,7 +366,14 @@ function readPdfHistory(): PdfHistoryEntry[] {
       if (typeof item.path !== 'string' || !item.path.trim() || typeof item.title !== 'string'
         || validPage === undefined || typeof scale !== 'string'
         || typeof updatedAt !== 'number' || !Number.isFinite(updatedAt)) return []
-      return [{ path: item.path, title: item.title, position: { page: validPage, scale }, updatedAt }]
+      const scaleExplicit = item.scaleExplicit === true
+      return [{
+        path: item.path,
+        title: item.title,
+        position: { page: validPage, scale: scale === 'page-width' && !scaleExplicit ? '1.8' : scale },
+        scaleExplicit,
+        updatedAt,
+      }]
     }).sort((left, right) => right.updatedAt - left.updatedAt).slice(0, 30)
   } catch { return [] }
 }
@@ -537,7 +545,7 @@ const leftPanelTab = ref<'files' | 'outline'>('files')
 const contextPanelOpen = ref(false)
 const outlineQuery = ref('')
 const fileBrowserMode = ref<'list' | 'tree'>('tree')
-const sidebarFilter = ref<'markdown' | 'pdf' | 'all' | 'hidden' | 'glob'>('markdown')
+const sidebarFilter = ref<'markdown' | 'pdf' | 'all' | 'hidden' | 'glob'>('all')
 const sidebarGlob = ref('*.md')
 const savedFileSort = localStorage.getItem('moyue:file-sort') as FileSortMode | null
 const fileSort = ref<FileSortMode>(savedFileSort && ['name', 'natural', 'created', 'modified', 'size'].includes(savedFileSort) ? savedFileSort : 'name')
@@ -558,6 +566,7 @@ const filesystemMovingSource = ref('')
 const filesystemFiles = ref<WorkspaceFile[]>([])
 const filesystemFilesDirectory = ref<string | null>(null)
 const tabListOpen = ref(false)
+const tabListType = ref<'markdown' | 'pdf'>('markdown')
 const dualDocumentMode = ref(false)
 const showSecondDocument = computed(() => !activePdfId.value && dualDocumentMode.value && store.openDocuments.length > 1)
 const leftDocumentWidth = ref(50)
@@ -919,11 +928,37 @@ const currentAnnotationsByRegion = computed(() => {
   return grouped
 })
 const filteredOpenDocuments = computed(() => {
-  const needle = tabSearchQuery.value.trim().toLowerCase()
-  if (!needle) return readerTabs.value
-  return readerTabs.value.filter((document) => `${document.title} ${document.path}`.toLowerCase().includes(needle))
+  const needle = tabListQuery.value
+  const documents = readerTabs.value.filter((document) => tabListType.value === 'markdown' ? !('position' in document) : ('position' in document))
+  if (!needle) return documents
+  return documents.filter((document) => `${document.title} ${document.path}`.toLowerCase().includes(needle))
+})
+const tabListQuery = computed(() => tabSearchQuery.value.trim().toLowerCase())
+const recentMarkdownDocuments = computed(() => store.recentTabIds.map(store.documentById)
+  .filter((document): document is ReaderDocument => Boolean(document)).slice(0, 5))
+const recentPdfDocuments = computed<PdfTab[]>(() => {
+  const openByPath = new Map(pdfTabs.value.map(tab => [filePathKey(tab.path), tab]))
+  const entries = pdfHistory.value.map(entry => {
+    const openTab = openByPath.get(filePathKey(entry.path))
+    return openTab ?? {
+      id: `pdf-history-${filePathKey(entry.path)}`,
+      path: entry.path,
+      title: entry.title,
+      source: entry.path,
+      position: { ...entry.position },
+    }
+  })
+  for (const tab of pdfTabs.value) {
+    if (!entries.some(entry => filePathKey(entry.path) === filePathKey(tab.path))) entries.push(tab)
+  }
+  return entries.slice(0, 5)
 })
 const groupedOpenDocuments = computed(() => {
+  if (tabListType.value === 'pdf') {
+    const needle = tabListQuery.value
+    const documents = recentPdfDocuments.value.filter(document => !needle || `${document.title} ${document.path}`.toLowerCase().includes(needle))
+    return documents.length ? [{ directory: 'PDF 最近访问', documents, recent: true }] : []
+  }
   const groups = new Map<string, (typeof readerTabs.value)[number][]>()
   for (const document of filteredOpenDocuments.value.slice().reverse()) {
     const directory = directoryOf(document.path)
@@ -932,9 +967,8 @@ const groupedOpenDocuments = computed(() => {
     else groups.set(directory, [document])
   }
   const folders = [...groups].map(([directory, documents]) => ({ directory, documents, recent: false }))
-  if (tabSearchQuery.value.trim()) return folders
-  const documents = store.recentTabIds.slice(0, 5).map(store.documentById)
-    .filter((document): document is ReaderDocument => Boolean(document))
+  if (tabListQuery.value) return folders
+  const documents = recentMarkdownDocuments.value
   return documents.length ? [{ directory: '最近访问', documents, recent: true }, ...folders] : folders
 })
 const libraryNow = ref(Date.now())
@@ -5110,6 +5144,17 @@ function toggleTabList() {
   tabContextMenu.value = null
 }
 
+function selectTabListType(type: 'markdown' | 'pdf') {
+  tabListType.value = type
+  tabSearchQuery.value = ''
+}
+
+async function openTabListDocument(document: ReaderDocument | PdfTab) {
+  if ('position' in document) await openPdf(document.path)
+  else await chooseDocument(document.id)
+  closeTabMenus()
+}
+
 function openTabContextMenu(event: MouseEvent | KeyboardEvent, documentId: string) {
   tabMenuTrigger = event.currentTarget as HTMLElement
   const bounds = tabMenuTrigger.getBoundingClientRect()
@@ -6457,7 +6502,7 @@ async function openPdf(file?: string | File) {
       ? pdfHistory.value.find(item => filePathKey(item.path) === filePathKey(path))
       : undefined
     const tab = existing ?? {
-      id: `pdf-tab-${++nextPdfId}`, path, title: fileNameOf(path), source: selected, position: { page: 1, scale: 'page-width' },
+      id: `pdf-tab-${++nextPdfId}`, path, title: fileNameOf(path), source: selected, position: { page: 1, scale: '1.8' },
       ...(history ? { position: { ...history.position } } : {}),
     }
     await activatePdfTab(tab)
@@ -6828,6 +6873,7 @@ function rememberPdfHistory(tab: Pick<PdfTab, 'path' | 'title' | 'source' | 'pos
     path: tab.path,
     title: tab.title,
     position: { page: Math.max(1, Math.floor(tab.position.page)), scale: tab.position.scale },
+    scaleExplicit: tab.position.scale !== '1.8',
     updatedAt: Date.now(),
   }
   pdfHistory.value = [entry, ...pdfHistory.value.filter(item => filePathKey(item.path) !== key)].slice(0, 30)
@@ -8594,16 +8640,20 @@ export type SettingsBindings = typeof settingsBindings
             :style="showSecondDocument ? { '--document-pane-left-ratio': leftDocumentWidth / 100 } : undefined">
           <div v-if="tabListOpen" id="reader-tab-list" class="tab-list-popover" role="menu" @click.stop>
             <div class="tab-list-heading"><span>已打开文档</span><small>{{ readerTabs.length }}</small></div>
-            <Input v-if="readerTabs.length > 3" v-model="tabSearchQuery" class="tab-list-search" allow-clear placeholder="搜索已打开标签…" :input-attrs="{ 'aria-label': '搜索已打开标签' }"><template #prefix><AppIcon name="search" :size="13" /></template></Input>
+            <div class="tab-list-type-tabs" role="tablist" aria-label="文档类型">
+              <button type="button" role="tab" :aria-selected="tabListType === 'markdown'" :class="{ active: tabListType === 'markdown' }" @click="selectTabListType('markdown')">Markdown</button>
+              <button type="button" role="tab" :aria-selected="tabListType === 'pdf'" :class="{ active: tabListType === 'pdf' }" @click="selectTabListType('pdf')">PDF</button>
+            </div>
+            <Input v-if="(tabListType === 'markdown' ? readerTabs.length : recentPdfDocuments.length) > 3" v-model="tabSearchQuery" class="tab-list-search" allow-clear :placeholder="tabListType === 'pdf' ? '搜索 PDF 最近阅读…' : '搜索 Markdown 最近访问…'" :input-attrs="{ 'aria-label': tabListType === 'pdf' ? '搜索 PDF 最近阅读' : '搜索 Markdown 最近访问' }"><template #prefix><AppIcon name="search" :size="13" /></template></Input>
             <div v-for="group in groupedOpenDocuments" :key="group.recent ? 0 : group.directory" class="tab-list-group" role="group" :aria-label="group.directory">
               <div class="tab-list-group-heading" :title="group.directory"><AppIcon :name="group.recent ? 'history' : 'folder'" :size="13" /><span class="tab-list-group-copy"><strong>{{ group.recent ? group.directory : folderNameOf(group.directory) }}</strong><small v-if="!group.recent && group.directory !== '当前工作区'">{{ group.directory }}</small></span><small class="tab-list-group-count">{{ group.documents.length }}</small></div>
-              <button v-for="document in group.documents" :key="document.id" class="tab-list-item" :class="{ active: activeReaderTabId === document.id }" type="button" role="menuitem" @click="chooseDocument(document.id); closeTabMenus()">
-                <AppIcon name="reader" :size="14" />
+              <button v-for="document in group.documents" :key="document.id" class="tab-list-item" :class="{ active: activeReaderTabId === document.id }" type="button" role="menuitem" @click="openTabListDocument(document)">
+                <AppIcon :name="'position' in document ? 'file' : 'reader'" :size="14" />
                 <span class="tab-list-copy"><strong :title="document.path">{{ fileNameOf(document.path) }}</strong><small :title="document.title">{{ displayTitle(document.title) }}</small></span>
                 <AppIcon v-if="activeReaderTabId === document.id" name="check" :size="13" />
               </button>
             </div>
-            <div v-if="!filteredOpenDocuments.length" class="tab-list-empty">没有匹配的标签</div>
+            <div v-if="!groupedOpenDocuments.length" class="tab-list-empty">{{ tabListType === 'pdf' ? '还没有 PDF 阅读记录' : '没有匹配的 Markdown 标签' }}</div>
             <button class="tab-reopen-button" type="button" role="menuitem" :disabled="!recentlyClosedTabs.length" @click="reopenLastClosedTab"><AppIcon name="history" :size="13" />重新打开上一个标签</button>
           </div>
           <component :is="PdfReader" v-if="activePdf && PdfReader" :key="activePdf.id" ref="pdfReader"

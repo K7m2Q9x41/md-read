@@ -18,8 +18,8 @@ it('rejoins split titles and maps Chinese and decimal section numbers to clickab
     page(2, [textItem('1.1 Start here', 40, 700, 16, 'title'), ...body()]),
   ]
   expect(detectPdfHeadings(pages).map(({ text, depth, regionId }) => ({ text, depth, regionId }))).toEqual([
-    { text: '第一章 阅读方法', depth: 1, regionId: 'pdf-page-1' },
-    { text: '1.1 Start here', depth: 2, regionId: 'pdf-page-2' },
+    { text: '第一章 阅读方法', depth: 1, regionId: 'pdf-page-1-72000' },
+    { text: '1.1 Start here', depth: 2, regionId: 'pdf-page-2-70000' },
   ])
 })
 
